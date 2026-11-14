@@ -12,12 +12,21 @@ DIR is a site's public/ directory (Cloudflare Workers static assets / Pages
 For each DIR/*.html it finds the inline executable scripts (<script> with no
 src and no type, or a JavaScript or module type; application/ld+json and other
 data blocks are skipped), hashes the exact text between <script ...> and
-</script> the way CSP does (base64 of sha256 of the UTF-8 bytes), and requires
-that hash in the script-src of every Content-Security-Policy the page's
-_headers blocks give it (default-src when a policy has no script-src; a page
-no policy governs is not checked). It also fails on an on*= attribute or a
-javascript: URL, which a hash-only policy blocks. A hash in _headers that no
-page uses is printed as info and does not fail.
+</script> the way CSP does (base64 of the UTF-8 bytes' digest), and requires
+that hash in the source list of every Content-Security-Policy the page's
+_headers blocks give it. The list is read as CSP Level 3 does for a <script>
+element: the first present of script-src-elem, script-src, default-src (a page
+no policy governs, or a policy with none of the three, is not checked). Hash
+sources 'sha256-', 'sha384-' and 'sha512-' are accepted, the name in any case
+and the digest in base64 or base64url, as CSP3 compares them. Nonces are not
+read (a static site has no per-response nonce), so a directive with only
+nonces, or only 'unsafe-inline', reports every script STALE: the safe
+direction. Each script reports the first policy it fails, so after a fix a
+second policy on the same page may still fail. It also fails on an on*=
+attribute or a javascript: URL on every page, which a hash-only policy
+without 'unsafe-hashes' blocks. A hash that no page's script matches, in a
+directive that governs <script>, is printed as info and does not fail; hashes
+in a directive another overrides are not read.
 
 _headers forms understood: `#` comment lines, blank lines, a path line at
 column 0 (`/*`, `/`, an exact path, or a prefix ending `/*`), then indented
@@ -92,22 +101,43 @@ def pattern_matches(pat, page):
     return pat in urls
 
 
+ALGOS = ("sha256", "sha384", "sha512")
+
+
 def script_sources(policy):
-    """The source list that governs scripts: script-src, else default-src, else None."""
+    """-> (directive name, source list) that governs a <script> element under CSP3
+    (script-src-elem, else script-src, else default-src), or None if the policy
+    has none of them. Directive names are case-insensitive, the first wins."""
     dirs = {}
     for part in policy.split(";"):
         toks = part.split()
         if toks:
             dirs.setdefault(toks[0].lower(), toks[1:])
-    return dirs.get("script-src", dirs.get("default-src"))
+    for name in ("script-src-elem", "script-src", "default-src"):
+        if name in dirs:
+            return name, dirs[name]
+    return None
 
 
 def hashes_of(sources):
-    return {s[1:-1] for s in sources if s.startswith("'sha256-") and s.endswith("'")}
+    """-> {algorithm: set of base64 digests} for the 'shaNNN-...' sources. As CSP3
+    matches them: the algorithm name in any case, base64url read as base64."""
+    out = {}
+    for s in sources:
+        if len(s) > 2 and s[0] == "'" and s[-1] == "'":
+            algo, dash, dg = s[1:-1].partition("-")
+            algo = algo.lower()
+            if dash and algo in ALGOS:
+                out.setdefault(algo, set()).add(dg.replace("-", "+").replace("_", "/"))
+    return out
 
 
-def csp_hash(body):
-    return "sha256-" + base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode()
+def digest(body, algo):
+    return base64.b64encode(hashlib.new(algo, body.encode("utf-8")).digest()).decode()
+
+
+def csp_hash(body, algo="sha256"):
+    return algo + "-" + digest(body, algo)
 
 
 SCRIPT_RE = re.compile(r"<script\b((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>(.*?)</script\s*>", re.S | re.I)
@@ -163,6 +193,8 @@ def check(d):
         return 2, ["no .html pages in %s" % d]
     out, bad = [], 0
     used, nscripts = set(), 0
+    algos_listed = {a for _, pols in blocks for pol in pols
+                    for a in hashes_of((script_sources(pol) or (None, []))[1])}
     for page in pages:
         try:
             with open(os.path.join(d, page), encoding="utf-8") as f:
@@ -175,20 +207,26 @@ def check(d):
             bad += 1
         policies = [pol for pat, pols in blocks if pattern_matches(pat, page) for pol in pols]
         for i, body in enumerate(scripts, 1):
-            h = csp_hash(body)
-            used.add(h)
+            used.update((a, digest(body, a)) for a in algos_listed)
             nscripts += 1
             for pol in policies:
-                src = script_sources(pol)
-                if src is not None and h not in hashes_of(src):
-                    out.append("STALE %s: inline script %d %s not in script-src" % (page, i, h))
+                gov = script_sources(pol)
+                if gov is None:
+                    continue
+                name, src = gov
+                hs = hashes_of(src)
+                if not any(digest(body, a) in hs[a] for a in hs):
+                    first = next((a for a in ALGOS if a in hs), "sha256")
+                    out.append("STALE %s: inline script %d %s not in %s" % (page, i, csp_hash(body, first), name))
                     bad += 1
                     break
     for pat, pols in blocks:
         for pol in pols:
-            for h in sorted(hashes_of(script_sources(pol) or [])):
-                if h not in used:
-                    out.append("info: %s in %s (%s) is used by no page" % (h, "_headers", pat))
+            hs = hashes_of((script_sources(pol) or (None, []))[1])
+            for a in ALGOS:
+                for dg in sorted(hs.get(a, ())):
+                    if (a, dg) not in used:
+                        out.append("info: %s-%s in %s (%s) is used by no page" % (a, dg, "_headers", pat))
     if not bad:
         out.append("ok: %d pages, %d inline scripts, every one allowed by hash" % (len(pages), nscripts))
     return (1 if bad else 0), out
@@ -245,6 +283,33 @@ def selftest():
     case("unknown form: detach line", {"_headers": "/*\n  ! Content-Security-Policy\n", "index.html": page(A)}, 2, "unparsed")
     case("unknown form: header before path", {"_headers": "  X: y\n", "index.html": page(A)}, 2, "unparsed")
     case("no pages", {"_headers": hdr(ha)}, 2, "no .html")
+    h384 = csp_hash(A, "sha384")
+    h512b = csp_hash(B, "sha512")
+
+    def pol(policy, path="/*"):
+        return "%s\n  Content-Security-Policy: %s\n" % (path, policy)
+
+    case("script-src-elem lacks the hash while script-src has it: STALE names script-src-elem",
+         {"_headers": pol("script-src '%s'; script-src-elem 'self' '%s'" % (ha, hb)), "index.html": page(A)}, 1,
+         "STALE index.html: inline script 1 %s not in script-src-elem" % ha)
+    case("script-src-elem has the hash while script-src does not",
+         {"_headers": pol("script-src 'self'; script-src-elem '%s'" % ha), "index.html": page(A)}, 0, "ok: 1 pages")
+    case("sha384 source matches", {"_headers": pol("script-src '%s'" % h384), "index.html": page(A)}, 0, "ok: 1 pages")
+    case("sha512 source for a different body is stale, prints that algorithm",
+         {"_headers": pol("script-src '%s'" % h512b), "index.html": page(A)}, 1,
+         "STALE index.html: inline script 1 %s not in script-src" % csp_hash(A, "sha512"))
+    case("unused sha384 hash is info only",
+         {"_headers": pol("script-src '%s' '%s'" % (ha, csp_hash(B, "sha384"))), "index.html": page(A)}, 0,
+         "info: %s" % csp_hash(B, "sha384"))
+    case("default-src fallback still works (stale)",
+         {"_headers": pol("default-src 'self' '%s'" % hb), "index.html": page(A)}, 1, "not in default-src")
+    case("default-src fallback still works (clean)", {"_headers": pol("default-src '%s'" % ha), "index.html": page(A)}, 0)
+    case("upper-case algorithm name matches",
+         {"_headers": pol("script-src 'SHA256-%s'" % ha[len("sha256-"):]), "index.html": page(A)}, 0, "ok: 1 pages")
+    case("base64url digest matches, and is not reported unused",
+         {"_headers": pol("script-src '%s'" % ha.replace("+", "-").replace("/", "_")), "index.html": page(A)}, 0, "ok: 1 pages")
+    case("unsafe-inline only: every script stale",
+         {"_headers": pol("script-src 'unsafe-inline'"), "index.html": page(A)}, 1, "STALE")
     n_ok = sum(results)
     print("selftest: %d passed, %d failed" % (n_ok, len(results) - n_ok))
     return 0 if n_ok == len(results) else 1

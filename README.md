@@ -20,7 +20,7 @@ bypassed by someone who means to.
 | `git-hooks/pre-push` | on every `git push` to github.com | the same cross-references in any commit being pushed, unless the target repo is known public (the gate behind `commit-msg`, which git skips for `-n`, cherry-pick, rebase and `am`); and any push to a GitHub repo that is not known private, unless `GATES_PUBLIC_PUSH_OK=yes` is on the command |
 | `public-scan.sh DIR` | by hand, before a directory goes public | IPv4, IPv6 and MAC addresses, Tailscale names, email addresses, phone numbers, token and key shapes of a dozen vendors, private key blocks, passwords in assignments and URLs, and your own list of private terms |
 | `check-media-metadata.py PATH...` | by hand, before photos or video go public | location and device metadata: every image and video is read by its bytes against a per-format allow-list of segments, chunks, boxes and tags, and what is not on the list is refused, the tag named and never its value |
-| `check-csp-hashes.py DIR` | by hand, before a static site is deployed | an inline script the site's own Content-Security-Policy would block: every inline `<script>` in `DIR/*.html` must have its hash in the `script-src` that `DIR/_headers` gives the page; also an `on*=` attribute or a `javascript:` URL, which a hash-only policy blocks |
+| `check-csp-hashes.py DIR` | by hand, before a static site is deployed | an inline script the site's own Content-Security-Policy would block: every inline `<script>` in `DIR/*.html` must have its hash in the directive that governs it (`script-src-elem`, else `script-src`, else `default-src`) in each policy `DIR/_headers` gives the page; also an `on*=` attribute or a `javascript:` URL, which a hash-only policy blocks |
 | `check-visibility.sh OWNER REPO` | from `pre-push`, or by hand | prints `public`, `private` or `ask`; an answer it cannot settle is `ask`, not `private` (a 404, which is also what a misspelt name gets, is `private`: see below) |
 
 No gate scans the file content of past commits. `public-scan.sh` reads the
@@ -356,19 +356,27 @@ Pages, or Workers static assets). DIR is the directory that holds the
 pages and `_headers`. A CSP that allows inline scripts by hash breaks a
 page when one of those scripts is edited and the hash is not, and a
 browser reports that only in its console. This finds it before the deploy,
-with no browser: for each `DIR/*.html` (not subdirectories) it hashes every
-inline executable script the way CSP does (sha256 of the exact text between
-the tags, base64) and requires that hash in the `script-src` of every
-policy `_headers` applies to the page, or `default-src` when a policy has no
-`script-src`. JSON-LD and other data blocks are skipped, and a page that no
-policy covers gets no hash check. On every page it also fails on an `on*=`
-attribute or a `javascript:` URL, which a hash-only policy without
-`'unsafe-hashes'` blocks. It reads only `script-src` and `default-src`, not
-`script-src-elem`, and only `'sha256-...'` sources, so a policy that uses
-`script-src-elem`, sha384, sha512 or nonces is not checked correctly, and
-a script holding `<!--` in a string is hashed wrong (HTML comments are
-stripped first). A hash in
-`_headers` that no page uses is printed as information and does not fail.
+with no browser. For each `DIR/*.html` (not subdirectories) it takes every
+inline executable script's exact text between the tags and requires its
+digest (sha256, sha384 or sha512, base64) in every policy `_headers`
+applies to the page, in the directive CSP Level 3 uses for a `<script>`
+element: `script-src-elem`, else `script-src`, else `default-src`. Hash
+sources match as CSP compares them: the algorithm name in any case, the
+digest in base64 or base64url. JSON-LD and other data blocks are skipped,
+and a page that no policy covers gets no hash check. On every page it also
+fails on an `on*=` attribute or a `javascript:` URL, which a hash-only
+policy without `'unsafe-hashes'` blocks.
+
+What it does not do: nonces are not read (a static site has no
+per-response nonce), so a directive with only nonces, or only
+`'unsafe-inline'`, reports every script as stale, the safe direction. Each
+script reports the first policy it fails, so after a fix a second policy on
+the same page may still fail; rerun until clean. A script holding `<!--` in
+a string is hashed wrong (HTML comments are stripped first). A hash that no
+page's script matches is printed as information and does not fail, but only
+from the directive that governs `<script>`: hashes left in a `script-src`
+that a `script-src-elem` overrides are not reported.
+
 `_headers` it does not understand (placeholders, `!` detach lines, a splat
 in the middle of a path) is exit 2, not a guess.
 

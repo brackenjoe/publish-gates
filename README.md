@@ -20,6 +20,7 @@ bypassed by someone who means to.
 | `git-hooks/pre-push` | on every `git push` to github.com | the same cross-references in any commit being pushed, unless the target repo is known public (the gate behind `commit-msg`, which git skips for `-n`, cherry-pick, rebase and `am`); and any push to a GitHub repo that is not known private, unless `GATES_PUBLIC_PUSH_OK=yes` is on the command |
 | `public-scan.sh DIR` | by hand, before a directory goes public | IPv4, IPv6 and MAC addresses, Tailscale names, email addresses, phone numbers, token and key shapes of a dozen vendors, private key blocks, passwords in assignments and URLs, and your own list of private terms |
 | `check-media-metadata.py PATH...` | by hand, before photos or video go public | location and device metadata: every image and video is read by its bytes against a per-format allow-list of segments, chunks, boxes and tags, and what is not on the list is refused, the tag named and never its value |
+| `check-csp-hashes.py DIR` | by hand, before a static site is deployed | an inline script the site's own Content-Security-Policy would block: every inline `<script>` in `DIR/*.html` must have its hash in the `script-src` that `DIR/_headers` gives the page; also an `on*=` attribute or a `javascript:` URL, which a hash-only policy blocks |
 | `check-visibility.sh OWNER REPO` | from `pre-push`, or by hand | prints `public`, `private` or `ask`; an answer it cannot settle is `ask`, not `private` (a 404, which is also what a misspelt name gets, is `private`: see below) |
 
 No gate scans the file content of past commits. `public-scan.sh` reads the
@@ -43,7 +44,7 @@ your own copy decides).
 
 **Requirements:** bash 4.4 or later (`scan.sh` and `public-scan.sh` use
 associative arrays and `mapfile -d`; macOS ships 3.2, and `public-scan.sh`
-exits 2 naming the version), Python 3.7 or later for `check-media-metadata.py`, GNU grep with PCRE (`grep -P`; `public-scan.sh` checks at start
+exits 2 naming the version), Python 3.7 or later for `check-media-metadata.py`, Python 3 for `check-csp-hashes.py` (tested on 3.12), GNU grep with PCRE (`grep -P`; `public-scan.sh` checks at start
 and exits 2 without it), git 2.31 or later (`rev-parse --path-format`),
 coreutils `timeout` for `scan.sh --deps` and to bound `pre-push`'s network calls, curl for `check-visibility.sh`
 (and, optionally, the GitHub CLI `gh`, logged in, plus `timeout`, for its second opinion),
@@ -345,6 +346,36 @@ MPEG-TS, the content of comments), are in the file's docstring.
 `test-check-media-metadata.sh` builds a fixture for each of the main rules
 and runs it.
 
+## check-csp-hashes.py
+
+    python3 -I check-csp-hashes.py DIR
+    python3 -I check-csp-hashes.py --selftest
+
+For a static site whose headers come from a `_headers` file (Cloudflare
+Pages, or Workers static assets). DIR is the directory that holds the
+pages and `_headers`. A CSP that allows inline scripts by hash breaks a
+page when one of those scripts is edited and the hash is not, and a
+browser reports that only in its console. This finds it before the deploy,
+with no browser: for each `DIR/*.html` (not subdirectories) it hashes every
+inline executable script the way CSP does (sha256 of the exact text between
+the tags, base64) and requires that hash in the `script-src` of every
+policy `_headers` applies to the page, or `default-src` when a policy has no
+`script-src`. JSON-LD and other data blocks are skipped, and a page that no
+policy covers gets no hash check. On every page it also fails on an `on*=`
+attribute or a `javascript:` URL, which a hash-only policy without
+`'unsafe-hashes'` blocks. It reads only `script-src` and `default-src`, not
+`script-src-elem`, and only `'sha256-...'` sources, so a policy that uses
+`script-src-elem`, sha384, sha512 or nonces is not checked correctly, and
+a script holding `<!--` in a string is hashed wrong (HTML comments are
+stripped first). A hash in
+`_headers` that no page uses is printed as information and does not fail.
+`_headers` it does not understand (placeholders, `!` detach lines, a splat
+in the middle of a path) is exit 2, not a guess.
+
+Standard library only, read-only. One line per problem. Exit 0 clean, 1 a
+problem, 2 usage, an unreadable or unparsed `_headers`, an unreadable
+page, or no `.html` pages in DIR.
+
 ## check-visibility.sh
 
     check-visibility.sh OWNER REPO
@@ -387,11 +418,12 @@ stdout stays one word.
     ./test-git-hooks.sh        # commit-msg and pre-push, with a stub in place of the network
     ./test-public-scan.sh      # public-scan.sh, in temp directories
     ./check-visibility.sh --selftest
+    python3 -I check-csp-hashes.py --selftest
     ./test-check-media-metadata.sh   # the media gate, 53 fixture cases (needs ffmpeg)
 
-All offline, bash. `test-scan.sh` needs the scanner tools above;
+All offline. `test-scan.sh` needs the scanner tools above;
 `test-check-media-metadata.sh` needs python3 and ffmpeg with ffprobe,
-libx264, libwebp and libvpx-vp9; `test-public-scan.sh` needs git, perl and GNU grep with PCRE; the others need only git.
+libx264, libwebp and libvpx-vp9; `test-public-scan.sh` needs git, perl and GNU grep with PCRE; `check-csp-hashes.py --selftest` needs python3; the others need only git.
 
 The tests' fixtures hold email-shaped strings on purpose (`t@example.invalid`
 as the temp repos' author, the `git@` URL form), so `public-scan.sh .` run on

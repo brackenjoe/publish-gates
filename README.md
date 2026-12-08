@@ -15,7 +15,7 @@ bypassed by someone who means to.
 | gate | runs | what it stops |
 |---|---|---|
 | `scan.sh` | by hand, or from `git-hooks/pre-commit` on `git commit` | syntax errors and undefined names (ruff), insecure Python patterns (bandit), shell mistakes (shellcheck) and secret shapes (gitleaks) in the files being committed |
-| `git-hooks/pre-commit` | on `git commit`, in repos that opt in with `gates.scan true` | a commit that `scan.sh --staged` finds something in |
+| `git-hooks/pre-commit` | on `git commit`, in repos that opt in with `gates.scan true`, `gates.pathCommit true` or both | a commit that `scan.sh --staged` finds something in; and, with `gates.pathCommit`, a commit in the main checkout that names no paths, which would take whatever is staged, including what someone else staged in a checkout several people or agents share |
 | `git-hooks/commit-msg` | on `git commit` in a private repo | a message holding `owner/repo#N`, `owner/repo@sha` or a github.com issue, pull, commit or discussions URL: GitHub posts the commit's title on that public item's timeline, which leaks a private repo's history one line at a time |
 | `git-hooks/pre-push` | on every `git push` to github.com | the same cross-references in any commit being pushed, unless the target repo is known public (the gate behind `commit-msg`, which git skips for `-n`, cherry-pick, rebase and `am`); and any push to a GitHub repo that is not known private, unless `GATES_PUBLIC_PUSH_OK=yes` is on the command |
 | `public-scan.sh DIR` | by hand, before a directory goes public | IPv4, IPv6 and MAC addresses, Tailscale names, email addresses, phone numbers, token and key shapes of a dozen vendors, private key blocks, passwords in assignments and URLs, and your own list of private terms |
@@ -85,6 +85,7 @@ origin. Everything else is opt-in by git config:
 
     git config --global --add gates.privateRepo OWNER/REPO    # once per private repo
     git config gates.scan true                                # in each repo to scan
+    git config gates.pathCommit true                          # in each shared checkout
 
 `gates.privateRepo` is read with `git config --get-all`, so a local entry
 counts as well as a global one; names compare case-insensitively, as
@@ -94,7 +95,8 @@ list with `git config --get-all gates.privateRepo`: a second `git config
 --global gates.privateRepo` without `--add` replaces the first entry.
 `gates.scan` is read from the repo being committed in; a worktree shares
 its main checkout's local config. A value that is not a boolean refuses the
-commit rather than passing it.
+commit rather than passing it. `gates.pathCommit` is read the same way and
+is independent of `gates.scan`.
 
 ## scan.sh
 
@@ -165,6 +167,31 @@ rebuild line). A staged `*requirements*.txt` prints a reminder to run
 `scan.sh --deps`; it does not block. If no `scan.sh` sits beside the hook's
 directory the commit passes with a one-line note. Bypass for one commit:
 `git commit --no-verify`.
+
+With `gates.pathCommit true` it first refuses (exit 1) a commit that names
+no paths, when the commit runs in the repo's main checkout: `git commit -m
+msg` and `git commit -a` are refused, `git commit -m msg -- PATHS` and `-o
+PATHS` pass. It is for a checkout that more than one person or agent works
+in: a path-less commit there takes everything staged, whoever staged it.
+`--amend` follows the same rule. One commit can be let through with
+`GATES_PATHLESS_OK=yes git commit ...`.
+
+Two limits. Concluding a merge or a cherry-pick that stopped on a conflict
+always needs that override (also before `--continue`): git allows no paths
+on that commit, so the hook's usual advice cannot be followed there, and
+its message says so. A conflicted revert takes paths like any commit. And the gate acts in the main checkout
+only. In a linked worktree it does nothing, so if the checkout people
+share is itself a linked worktree (a bare repository with worktrees, or one
+worktree several agents use), nothing is refused.
+
+How it tells: git gives the hook `GIT_INDEX_FILE`, and it is
+`next-index-<pid>.lock` only when paths were named (`index` for a plain
+commit, `index.lock` for `-a`). That is how git 2.43.0 behaves and it is
+not documented, so `test-git-hooks.sh` makes real commits and checks all
+four forms: if a git release changes it, the test fails, and a hook that
+sees an unexpected or unset value refuses, it does not pass. It catches a
+mistake, not someone set on committing: `--no-verify` and the override are
+both there.
 
 ## git-hooks/commit-msg and git-hooks/pre-push
 
@@ -423,7 +450,7 @@ stdout stays one word.
 ## Tests
 
     ./test-scan.sh             # scan.sh and pre-commit, in temp repos with the real linters
-    ./test-git-hooks.sh        # commit-msg and pre-push, with a stub in place of the network
+    ./test-git-hooks.sh        # commit-msg and pre-push, with a stub in place of the network; pre-commit's gates.pathCommit, with real commits
     ./test-public-scan.sh      # public-scan.sh, in temp directories
     ./check-visibility.sh --selftest
     python3 -I check-csp-hashes.py --selftest

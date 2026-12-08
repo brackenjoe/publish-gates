@@ -23,8 +23,62 @@
 # not block.
 # A gates.scan that is not a valid boolean refuses the commit (exit 2).
 # Bypass for one commit: git commit --no-verify.
+#
+# Second, independent opt-in: the boolean git config key gates.pathCommit.
+# Where it is true and the commit runs in the main checkout (not a linked
+# worktree), a commit that names no paths is refused (exit 1): several
+# sessions share that checkout, and a path-less commit takes whatever anyone
+# staged. Name the paths: git commit -m ... -- <paths>. It works without
+# gates.scan and is checked first. Unset is off; a malformed value refuses
+# (exit 2). Bypass for one commit: GATES_PATHLESS_OK=yes git commit ... (or
+# --no-verify). Concluding a merge or cherry-pick that stopped on a
+# conflict needs that bypass: git allows no paths there, so the commit cannot
+# name any. A conflicted revert takes paths like any commit. A linked worktree is never affected, which is also a limit: where
+# the shared checkout is itself a linked worktree (a bare repository with
+# worktrees), this gate does nothing.
+# How a commit that named paths is told apart is undocumented git behaviour,
+# measured on git 2.43.0: git exports GIT_INDEX_FILE to this hook as
+# <gitdir>/index for a path-less commit, <gitdir>/index.lock for commit -a,
+# and <gitdir>/next-index-<pid>.lock for commit -- paths and commit -o paths.
+# Only the last form is allowed. test-git-hooks.sh pins all four, so a git
+# upgrade that changes them fails the test rather than silently the gate.
+# It catches mistakes, not a hostile committer.
 # Unset (git config exit 1) means off. A malformed value makes git config fail
 # with another status; an unknown is not clean, so that refuses the commit.
+pc=$(git config --type=bool --get gates.pathCommit 2>/dev/null)
+pcrc=$?
+if [ "$pcrc" -ne 0 ] && [ "$pcrc" -ne 1 ]; then
+    echo "pre-commit: refused: gates.pathCommit is not a boolean (git config exit $pcrc, value: $(git config --get gates.pathCommit 2>/dev/null)); set it to true or false" >&2
+    exit 2
+fi
+if [ "$pcrc" -eq 0 ]; then
+    case $pc in
+    true)
+        gd=$(cd "$(git rev-parse --git-dir)" 2>/dev/null && pwd -P)
+        cd_=$(cd "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd -P)
+        if [ -n "$gd" ] && [ "$gd" = "$cd_" ] && [ "${GATES_PATHLESS_OK-}" != yes ]; then
+            case ${GIT_INDEX_FILE-} in
+            */next-index-*.lock | next-index-*.lock) ;;
+            *)
+                if [ -e "$gd/MERGE_HEAD" ] || [ -e "$gd/CHERRY_PICK_HEAD" ]; then
+                    echo "pre-commit: refused: this commit names no paths, and git allows none while it concludes a merge or cherry-pick. Check that everything staged is yours, then: GATES_PATHLESS_OK=yes git commit ... (or the same before --continue)" >&2
+                    exit 1
+                fi
+                echo "pre-commit: refused: this commit names no paths. Several sessions share this checkout and a path-less commit takes whatever anyone staged; commit with: git commit -m ... -- <paths>" >&2
+                echo "pre-commit: for this one commit only: GATES_PATHLESS_OK=yes git commit ..." >&2
+                exit 1
+                ;;
+            esac
+        fi
+        ;;
+    false) ;;
+    *)
+        echo "pre-commit: refused: gates.pathCommit has the unknown value '$pc'; set it to true or false" >&2
+        exit 2
+        ;;
+    esac
+fi
+
 gs=$(git config --type=bool --get gates.scan 2>/dev/null)
 gsrc=$?
 if [ "$gsrc" -eq 1 ]; then

@@ -50,6 +50,18 @@
 #                 unknown unless approved, an underscore alias passing
 #   locale        an invalid byte on a reference line refused by pre-push (a
 #                 --literally commit) and commit-msg under C.UTF-8
+#   pre-commit    gates.pathCommit (through real git commits, hook copied beside a
+#                 stub scan.sh): key unset: path-less passes; true in the main
+#                 checkout: path-less, -a refused, -- path and -o path pass,
+#                 GATES_PATHLESS_OK=yes passes, =1 refused, message names the
+#                 fix; false passes; malformed exits 2; linked worktree
+#                 path-less passes; --amend with and without paths; the
+#                 GIT_INDEX_FILE form git hands the hook for each kind of
+#                 commit (pinned: undocumented git behaviour); conflicted
+#                 merge and cherry-pick (own message, bypass concludes, git's
+#                 own no-paths refusal pinned) and revert (usual refusal,
+#                 -- path concludes it); gates.scan
+#                 still runs or skips as before with the key on and off
 #   commit-msg    origin example/private-one: owner/repo#12 refused,
 #                 "example/upstream PR 1235" accepted; origin a public fork:
 #                 the same message accepted; no origin: refused;
@@ -666,6 +678,168 @@ cmlocale() { # cmlocale NAME WANT_RC LOCALE LINE: commit-msg on a message file w
 cmlocale "invalid byte on the xref line, C.UTF-8: commit-msg refuses" 1 C.UTF-8 'see x/y#5 \377 here'
 cmlocale "invalid byte on the xref line, C: commit-msg refuses"       1 C 'see x/y#5 \377 here'
 cmlocale "invalid byte, no xref, C.UTF-8: commit-msg accepts"         0 C.UTF-8 'nothing \377 here'
+
+# pre-commit, gates.pathCommit. The hook is copied beside a stub scan.sh (the
+# hook runs ../scan.sh relative to itself) and real commits are made, because
+# the check reads GIT_INDEX_FILE as git exports it.
+PCD="$TMP/pc"; mkdir -p "$PCD/hooks"
+cp "$HOOKS/pre-commit" "$PCD/hooks/pre-commit"
+printf '#!/bin/sh\necho scanned >>"$PC_SCANLOG"\nexit "${PC_SCANRC:-0}"\n' >"$PCD/scan.sh"
+chmod +x "$PCD/scan.sh" "$PCD/hooks/pre-commit"
+export PC_SCANLOG="$TMP/pc-scan.log"
+PCR="$TMP/pcrepo"
+git init -q "$PCR" && git -C "$PCR" config user.email t@example.invalid && git -C "$PCR" config user.name t &&
+  git -C "$PCR" config core.hooksPath "$PCD/hooks" && git -C "$PCR" config commit.gpgsign false &&
+  echo 0 >"$PCR/f" && echo 0 >"$PCR/g" && git -C "$PCR" add f g && git -C "$PCR" -c core.hooksPath=/dev/null commit -q -m init ||
+  { echo "pre-commit fixture failed" >&2; exit 2; }
+git -C "$PCR" worktree add -q -b pcwt "$TMP/pcwt" || { echo "worktree fixture failed" >&2; exit 2; }
+PCN=0
+PCENV=""
+# pcc NAME WANT_RC WANT_STDERR_PATTERN REPO COMMIT_ARGS...: change f and g, stage both, run git
+# commit in REPO with the extra environment words in PCENV; sets pcerr and pcrc.
+pcc() {
+  local name=$1 want=$2 pat=$3 repo=$4; shift 4
+  PCN=$((PCN + 1))
+  echo "$PCN" >"$repo/f"; echo "$PCN" >"$repo/g"; git -C "$repo" add f g
+  : >"$PC_SCANLOG"
+  pcrc=0
+  # shellcheck disable=SC2086
+  pcerr=$(cd "$repo" && env $PCENV git commit -q "$@" 2>&1) || pcrc=$?
+  if [ "$pcrc" -ne "$want" ]; then bad "$name" "rc=$pcrc, want $want: $pcerr"; return; fi
+  if [ -n "$pat" ] && ! printf '%s' "$pcerr" | grep -q -- "$pat"; then bad "$name" "stderr lacks '$pat': $pcerr"; return; fi
+  ok "$name"
+}
+pcscans() { [ -s "$PC_SCANLOG" ]; }
+
+pcc "pathCommit unset: path-less commit passes"            0 '' "$PCR" -m a
+pcc "pathCommit unset: commit -- path passes"               0 '' "$PCR" -m a -- f
+git -C "$PCR" config gates.pathCommit false
+pcc "pathCommit false: path-less commit passes"             0 '' "$PCR" -m a
+git -C "$PCR" config gates.pathCommit true
+pcc "pathCommit true: path-less commit refused, names fix"  1 'git commit -m ... -- <paths>' "$PCR" -m a
+pcc "pathCommit true: refusal says why (shared checkout)"   1 'Several sessions share' "$PCR" -m a
+pcc "pathCommit true: commit -a refused"                    1 'names no paths' "$PCR" -a -m a
+pcc "pathCommit true: commit -- path passes"                0 '' "$PCR" -m a -- f
+pcc "pathCommit true: commit -o path passes"                0 '' "$PCR" -m a -o f
+pcc "pathCommit true: -- two paths passes"                  0 '' "$PCR" -m a -- f g
+PCENV="GATES_PATHLESS_OK=yes"
+pcc "pathCommit true: GATES_PATHLESS_OK=yes passes"         0 '' "$PCR" -m a
+PCENV="GATES_PATHLESS_OK=1"
+pcc "pathCommit true: GATES_PATHLESS_OK=1 refused"          1 'names no paths' "$PCR" -m a
+PCENV=""
+pcc "pathCommit true: --amend, no paths: refused"           1 'names no paths' "$PCR" --amend --no-edit
+pcc "pathCommit true: --amend -- path passes"               0 '' "$PCR" --amend --no-edit -- f
+pcc "pathCommit true: --amend -o path passes"               0 '' "$PCR" --amend --no-edit -o f
+pcc "pathCommit true: linked worktree, path-less passes"    0 '' "$TMP/pcwt" -m a
+pcc "pathCommit true: linked worktree, -a passes"           0 '' "$TMP/pcwt" -a -m a
+# malformed: git turns a hook's nonzero exit into 1, so also call the hook for its own status
+git -C "$PCR" config gates.pathCommit maybe
+pcc "pathCommit malformed: commit refused"                  1 'not a boolean' "$PCR" -m a -- f
+rc=0; err=$(cd "$PCR" && "$PCD/hooks/pre-commit" 2>&1) || rc=$?
+if [ "$rc" -eq 2 ] && printf '%s' "$err" | grep -q 'gates.pathCommit is not a boolean'; then ok "pathCommit malformed: hook exits 2"; else bad "pathCommit malformed: hook exits 2" "rc=$rc: $err"; fi
+git -C "$PCR" config gates.pathCommit true
+
+# pin what git exports as GIT_INDEX_FILE for each kind of commit (undocumented
+# behaviour, measured on git 2.43.0): a git that changes this must fail here
+PCPIN="$TMP/pc-pin"; mkdir -p "$PCPIN"
+printf '#!/bin/sh\nprintf "%%s\\n" "$GIT_INDEX_FILE" >"$PC_PINOUT"\nexit 0\n' >"$PCPIN/pre-commit"; chmod +x "$PCPIN/pre-commit"
+export PC_PINOUT="$TMP/pc-pin.out"
+pcpin() { # pcpin NAME WANT_REGEX COMMIT_ARGS...
+  local name=$1 want=$2 got; shift 2
+  PCN=$((PCN + 1)); echo "$PCN" >"$PCR/f"; git -C "$PCR" add f
+  : >"$PC_PINOUT"
+  (cd "$PCR" && git -c core.hooksPath="$PCPIN" commit -q "$@") >/dev/null 2>&1
+  got=$(cat "$PC_PINOUT")
+  if printf '%s' "$got" | grep -Eq "$want"; then ok "$name"; else bad "$name" "GIT_INDEX_FILE='$got', want /$want/"; fi
+}
+pcpin "git hands the hook .../index for a path-less commit"          '(^|/)index$' -m a
+pcpin "git hands the hook .../index.lock for commit -a"               '/index\.lock$' -a -m a
+pcpin "git hands the hook .../next-index-PID.lock for -- path"        '/next-index-[0-9]+\.lock$' -m a -- f
+pcpin "git hands the hook .../next-index-PID.lock for -o path"        '/next-index-[0-9]+\.lock$' -m a -o f
+pcpin "git hands the hook .../index for --amend, no paths"            '(^|/)index$' --amend --no-edit
+
+# interplay with gates.scan: independent in both directions
+git -C "$PCR" config gates.scan true
+pcc "scan on, pathCommit true, path-less: refused before the scan" 1 'names no paths' "$PCR" -m a
+if pcscans; then bad "scan on, pathCommit true, path-less: scan not run" "scan ran"; else ok "scan on, pathCommit true, path-less: scan not run"; fi
+pcc "scan on, pathCommit true, -- path: passes"                  0 '' "$PCR" -m a -- f
+if pcscans; then ok "scan on, pathCommit true, -- path: scan ran"; else bad "scan on, pathCommit true, -- path: scan ran" "scan did not run"; fi
+PCENV="PC_SCANRC=1"
+pcc "scan on, pathCommit true, -- path, scan fails: refused"     1 'refused (scan exit 1)' "$PCR" -m a -- f
+PCENV=""
+git -C "$PCR" config gates.pathCommit false
+pcc "scan on, pathCommit false, path-less: passes"               0 '' "$PCR" -m a
+if pcscans; then ok "scan on, pathCommit false: scan ran"; else bad "scan on, pathCommit false: scan ran" "scan did not run"; fi
+PCENV="PC_SCANRC=1"
+pcc "scan on, pathCommit false, scan fails: refused"             1 'refused (scan exit 1)' "$PCR" -m a
+git -C "$PCR" config --unset gates.pathCommit
+pcc "scan on, pathCommit unset, scan fails: refused"             1 'refused (scan exit 1)' "$PCR" -m a
+PCENV=""
+git -C "$PCR" config gates.scan false
+git -C "$PCR" config gates.pathCommit true
+pcc "scan off, pathCommit true, path-less: refused"              1 'names no paths' "$PCR" -m a
+pcc "scan off, pathCommit true, -- path: passes"                 0 '' "$PCR" -m a -- f
+if pcscans; then bad "scan off, pathCommit true: scan not run" "scan ran"; else ok "scan off, pathCommit true: scan not run"; fi
+git -C "$PCR" config --unset gates.scan
+pcc "scan unset, pathCommit true, path-less: refused"            1 'names no paths' "$PCR" -m a
+pcc "scan unset, pathCommit true, -- path: passes"               0 '' "$PCR" -m a -- f
+git -C "$PCR" config gates.scan maybe
+rc=0; err=$(cd "$PCR" && GIT_INDEX_FILE="$PCR/.git/next-index-1.lock" "$PCD/hooks/pre-commit" 2>&1) || rc=$?
+if [ "$rc" -eq 2 ] && printf '%s' "$err" | grep -q 'gates.scan is not a boolean'; then ok "gates.scan malformed still exits 2 with pathCommit true (paths named)"; else bad "gates.scan malformed still exits 2 with pathCommit true" "rc=$rc: $err"; fi
+
+# conflicted merge / cherry-pick / revert in the main checkout: git allows no
+# paths on the first two (the hook's own message; the bypass concludes), but a
+# conflicted revert takes paths, so it gets the usual refusal. Own repo, same
+# hook, reset to the tag "start" between cases.
+PMR="$TMP/pmrepo"
+pmg() { git -C "$PMR" -c core.hooksPath=/dev/null "$@"; }
+git init -q "$PMR" && git -C "$PMR" config user.email t@example.invalid && git -C "$PMR" config user.name t &&
+  git -C "$PMR" config core.hooksPath "$PCD/hooks" && git -C "$PMR" config commit.gpgsign false &&
+  git -C "$PMR" checkout -q -B main && echo base >"$PMR/c" && echo base >"$PMR/o" &&
+  git -C "$PMR" add c o && pmg commit -q -m base &&
+  git -C "$PMR" checkout -q -b side && echo side >"$PMR/c" && pmg commit -q -am side &&
+  git -C "$PMR" checkout -q main && echo main >"$PMR/c" && pmg commit -q -am main && git -C "$PMR" tag start ||
+  { echo "pre-commit conflict fixture failed" >&2; exit 2; }
+git -C "$PMR" config gates.pathCommit true
+# pmx NAME WANT_RC WANT_PATTERN REJECT_PATTERN CMD...: run CMD in PMR with PCENV words
+pmx() {
+  local name=$1 want=$2 pat=$3 rej=$4 rc=0 out; shift 4
+  # shellcheck disable=SC2086
+  out=$(cd "$PMR" && env GIT_EDITOR=true $PCENV "$@" 2>&1) || rc=$?
+  if [ "$rc" -ne "$want" ]; then bad "$name" "rc=$rc, want $want: $out"; return; fi
+  if [ -n "$pat" ] && ! printf '%s' "$out" | grep -q -- "$pat"; then bad "$name" "output lacks '$pat': $out"; return; fi
+  if [ -n "$rej" ] && printf '%s' "$out" | grep -q -- "$rej"; then bad "$name" "output has '$rej': $out"; return; fi
+  ok "$name"
+}
+pmclean() { git -C "$PMR" merge --abort 2>/dev/null; git -C "$PMR" reset -q --hard start; git -C "$PMR" clean -qfd; }
+PCENV=""
+for kind in merge cherry-pick; do
+  pmclean
+  if [ "$kind" = merge ]; then git -C "$PMR" merge side >/dev/null 2>&1; hd=MERGE_HEAD
+  else git -C "$PMR" cherry-pick side >/dev/null 2>&1; hd=CHERRY_PICK_HEAD; fi
+  if [ ! -e "$PMR/.git/$hd" ]; then bad "conflicted $kind: fixture conflicts" "no $hd"; continue; fi
+  echo resolved >"$PMR/c"; git -C "$PMR" add c
+  pmx "conflicted $kind: path-less commit refused, merge/cherry-pick message" 1 'concludes a merge or cherry-pick' '' git commit --no-edit
+  pmx "conflicted $kind: $kind --continue refused, same message" 1 'concludes a merge or cherry-pick' '' git "$kind" --continue
+  pmx "conflicted $kind: git itself refuses commit -- file (pinned)" 128 'cannot do a partial commit' '' git commit --no-edit -- c
+  if [ -e "$PMR/.git/$hd" ]; then ok "conflicted $kind: still in progress after the refusals"; else bad "conflicted $kind: still in progress after the refusals" "$hd gone"; fi
+  PCENV="GATES_PATHLESS_OK=yes"
+  pmx "conflicted $kind: GATES_PATHLESS_OK=yes concludes it" 0 '' 'refused' git commit --no-edit
+  PCENV=""
+  if [ -e "$PMR/.git/$hd" ]; then bad "conflicted $kind: concluded, $hd gone" "$hd remains"; else ok "conflicted $kind: concluded, $hd gone"; fi
+done
+pmclean
+echo a >"$PMR/c"; pmg commit -q -am a; echo b >"$PMR/c"; pmg commit -q -am b
+git -C "$PMR" revert --no-edit HEAD~1 >/dev/null 2>&1
+if [ ! -e "$PMR/.git/REVERT_HEAD" ]; then bad "conflicted revert: fixture conflicts" "no REVERT_HEAD"; else
+  echo resolved >"$PMR/c"; echo extra >"$PMR/o"; git -C "$PMR" add c o
+  pmx "conflicted revert: path-less commit refused, usual message" 1 'names no paths' 'concludes a merge or cherry-pick' git commit --no-edit
+  pmx "conflicted revert: commit --no-edit -- file passes" 0 '' 'refused' git commit --no-edit -- c
+  if [ -e "$PMR/.git/REVERT_HEAD" ]; then bad "conflicted revert: REVERT_HEAD gone after" "remains"; else ok "conflicted revert: REVERT_HEAD gone after"; fi
+  cached=$(git -C "$PMR" diff --cached --name-only); inhead=$(git -C "$PMR" show --name-only --format= HEAD)
+  if [ "$cached" = o ] && [ "$inhead" = c ]; then ok "conflicted revert: unrelated staged file stays staged, out of the commit"; else bad "conflicted revert: unrelated staged file stays staged, out of the commit" "cached: $cached; head: $inhead"; fi
+fi
+pmclean
 
 echo "$pass passed, $failn failed"
 [ "$failn" -eq 0 ]

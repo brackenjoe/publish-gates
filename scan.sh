@@ -9,9 +9,18 @@
 #   scan.sh --all [-v|--verbose]        every tracked file (the whole index);
 #                                       -v also prints the known findings
 #   scan.sh --deps [VENV_DIR...]        pip-audit the venvs (needs network)
+#   scan.sh [--staged|--all] --secrets  gitleaks alone: the linters (ruff,
+#                                       bandit, shell lint) are not started and
+#                                       need not exist (a missing gitleaks is
+#                                       still exit 2); everything below about
+#                                       gitleaks holds. The last line ends
+#                                       "secrets only". Baseline notes for the
+#                                       other tools are not printed. Not with
+#                                       --deps.
 #
 # Exit 0 clean, 1 findings, 2 usage or setup error (a tool or config missing,
-# a scanner that started and left no exit status, or a bandit run that did
+# a scanner that started and left no exit status, gitleaks did not read a file
+# (see below), or a bandit run that did
 # not analyse every selected .py; under --deps any venv skipped; a selected
 # path whose name holds a newline or carriage return).
 #
@@ -43,25 +52,59 @@
 #               copy, so every selected file is read; [[rules.allowlists]] and
 #               the other global keys stay. The copy is checked with tomllib; if
 #               that fails, or the config cannot be read, it is exit 2. It runs
-#               "gitleaks dir" over a separate tree, $TMP/gl,
-#               holding the RAW blob of each path, read with git cat-file from
-#               the index. No .gitattributes filter, working-tree-encoding or
-#               -diff attribute applies, so none can hide content from it.
-#               Symlinks and gitlinks are not copied. Whole files are scanned,
-#               not only the added lines, so a secret already sitting in a
-#               modified file is reported; that is intended. Under --staged
-#               every staged path is read, so scan.exclude does not apply to
-#               it and it runs even when every staged path is excluded; under
-#               --all scan.exclude is honoured. Findings are reported under
-#               the repo path. Checked against gitleaks 8.30.1: dir mode reads
-#               a .gitleaksignore only from the source root (and from its
-#               working directory, -i); a .gitleaksignore in a subdirectory
-#               and a .gitleaks.toml anywhere in the source are not read. A
-#               tracked root .gitleaksignore is therefore written into the
-#               tree as .gitleaksignore.content (still scanned, reported under
-#               its real name), so the source root never holds a file gitleaks
-#               honours. -i points at a file that does not exist. Fingerprints
-#               carry the temp path, which no tracked file can match.
+#               "gitleaks dir" over trees of the RAW blob of each path, read
+#               with git cat-file from the index. No .gitattributes filter,
+#               working-tree-encoding or -diff attribute applies, so none can
+#               hide content from it. Symlinks and gitlinks are not copied.
+#               Whole files are scanned, not only the added lines, so a secret
+#               already sitting in a modified file is reported; that is
+#               intended. Under --staged every staged path is read, so
+#               scan.exclude does not apply to it and it runs even when every
+#               staged path is excluded; under --all scan.exclude is honoured.
+#               Findings are reported under the repo path, and a found secret
+#               is never printed, except one in a file NAME, whose path is
+#               printed. Checked against gitleaks 8.30.1: dir mode reads a
+#               .gitleaksignore only from the source root (and from its working
+#               directory, -i); a .gitleaksignore in a subdirectory and a
+#               .gitleaks.toml anywhere in the source are not read, and no file
+#               sits at the root of a tree here (each is under a numbered
+#               directory), so none is honoured. -i points at a file that does
+#               not exist. Fingerprints carry the temp path, which no tracked
+#               file can match.
+#               gitleaks dir skips, silently and with a clean exit, a file
+#               whose first bytes read as an application type (%PDF, {\rtf1,
+#               %!PS, PK, gzip, ELF, sqlite, ustar at byte 257, CD001 at byte
+#               32769) even when it is plain text, and a file named .7z .gz
+#               .tar .tar.gz .xz or .zip whatever it holds; and it misses a
+#               token across its read boundary (it reads 100000 bytes, then
+#               peeks 25000 more for a blank line). So each file is cut into
+#               pieces (gl_fill: at most 48000 bytes, overlapping by 8192 or
+#               more, cut at a newline when one is near, so a gitleaks:allow
+#               stays on its token line), each after a filler line of 40 KiB of
+#               spaces, and gitleaks runs twice, in parallel, over the same
+#               pieces; the findings are the union, deduplicated by path, line
+#               and rule, with real lines (so the baseline and inline
+#               suppression work as before):
+#                 named tree    NNNNNN/<real path>: the rules that have a path
+#                               (terraform, yaml) see the real name. A piece
+#                               of an archive-named file is skipped here.
+#                 neutral tree  fNNNNNN: each piece ends in a planted token
+#                               that the scan-canary rule (appended to the
+#                               config copy) finds, plus a piece list of the
+#                               path names, so a secret in a file name is
+#                               found (reported under the path, line 0). A
+#                               file that itself holds scancanary_ and 20
+#                               letters or digits is reported as scan-canary.
+#               Every neutral piece must be reported on its planted line, which
+#               is never printed; one that is not was not read: tool error
+#               (exit 2) naming the file. Because that copy has no path, the
+#               path allowlists of a rule do not hold: a token in a file the
+#               rule would skip by path is reported. A rule's content
+#               allowlists stay. Not found: an encoded secret is not reliably
+#               found (gitleaks decodes some base64), nor a compressed or
+#               split one, nor one longer than 8 KB across a cut. Temp space:
+#               about 5 times the size of the files scanned (two trees, 40 KiB
+#               of filler a piece), more for many small files.
 # Every linter ignores config files in the scanned tree (pyproject.toml,
 # ruff.toml, .shellcheckrc, .bandit). The only suppressions are the tools' own
 # comments: # noqa: CODE, # nosec BNNN, # shellcheck disable=SCNNNN, and
@@ -128,17 +171,20 @@ REBUILD="python3 -m venv $DIR/.venv-scan && $DIR/.venv-scan/bin/pip install -r $
 
 die() { echo "scan: $*" >&2; exit 2; }
 
-USAGE="usage: scan.sh [--staged | --all [-v|--verbose] | --deps [VENV_DIR...]]"
+USAGE="usage: scan.sh [--staged | --all [-v|--verbose]] [--secrets] | --deps [VENV_DIR...]"
 mode=staged
 verbose=0
+secrets=0
 if [ "${1:-}" = --deps ]; then
   mode=deps; shift
+  for arg in "$@"; do [ "$arg" != --secrets ] || die "$USAGE"; done
 else
   for arg in "$@"; do
     case $arg in
     --staged) mode=staged ;;
     --all) mode=all ;;
     -v | --verbose) verbose=1 ;;
+    --secrets) secrets=1 ;;
     *) die "$USAGE" ;;
     esac
   done
@@ -280,12 +326,14 @@ fi
 
 # ------------------------------------------------------ --staged and --all
 missing=()
-[ -x "$SCAN_VENV/bin/ruff" ] || missing+=("ruff ($SCAN_VENV/bin/ruff)")
-[ -x "$SCAN_VENV/bin/bandit" ] || missing+=("bandit ($SCAN_VENV/bin/bandit)")
-if [ ${#missing[@]} -gt 0 ]; then
-  die "setup: missing ${missing[*]}; rebuild the scanner venv: $REBUILD"
+if [ "$secrets" -eq 0 ]; then
+  [ -x "$SCAN_VENV/bin/ruff" ] || missing+=("ruff ($SCAN_VENV/bin/ruff)")
+  [ -x "$SCAN_VENV/bin/bandit" ] || missing+=("bandit ($SCAN_VENV/bin/bandit)")
+  if [ ${#missing[@]} -gt 0 ]; then
+    die "setup: missing ${missing[*]}; rebuild the scanner venv: $REBUILD"
+  fi
+  command -v shellcheck >/dev/null || die "setup: shellcheck not on PATH; see the publish-gates README, Setup"
 fi
-command -v shellcheck >/dev/null || die "setup: shellcheck not on PATH; see the publish-gates README, Setup"
 command -v python3 >/dev/null || die "setup: python3 not on PATH"
 [ -x "$GITLEAKS" ] || die "setup: gitleaks not found at $GITLEAKS; see the publish-gates README, Setup"
 [ -f "$GL_CONFIG" ] || die "setup: gitleaks config not found at $GL_CONFIG; see the publish-gates README, Setup"
@@ -347,16 +395,18 @@ for p in "${all[@]}"; do
   [ $skip -eq 1 ] || files+=("$p")
 done
 
+so=''
+[ "$secrets" -eq 0 ] || so=', secrets only'
 # Under --staged gitleaks reads every staged path and ignores scan.exclude, so
 # the early exit is only for a commit that holds nothing but deletions. Under
 # --all gitleaks reads files[], which honours the exclude list.
 if [ "$mode" = staged ]; then
   if git diff --cached --quiet --diff-filter=d; then
-    echo "scan: clean (0 files)"
+    echo "scan: clean (0 files${so})"
     exit 0
   fi
 elif [ ${#files[@]} -eq 0 ]; then
-  echo "scan: clean (0 files)"
+  echo "scan: clean (0 files${so})"
   exit 0
 fi
 
@@ -364,24 +414,68 @@ TMP=$(mktemp -d) || die "mktemp failed"
 trap 'rm -rf "$TMP"' EXIT
 W=$TMP/w
 mkdir "$W" || die "mkdir failed"
-if [ ${#files[@]} -gt 0 ]; then
+if [ ${#files[@]} -gt 0 ] && [ "$secrets" -eq 0 ]; then
   printf '%s\0' "${files[@]}" | git checkout-index --prefix="$W/" -z --stdin || die "could not export the index"
 fi
 
-# Fills the gitleaks tree: stdin is the NUL-separated path list, argv the
-# target directory and a file that records the alias used for a root
-# .gitleaksignore. Blobs come from the index (stage 0) through git cat-file,
-# so no attribute, filter or encoding touches them; symlinks and gitlinks
-# are left out.
+# Fills the gitleaks trees: stdin is the NUL-separated path list, argv the
+# named tree, the neutral tree and the map file. Blobs come from the index
+# (stage 0) through git cat-file, so no attribute, filter or encoding touches
+# them; symlinks and gitlinks are left out.
+# gitleaks dir skips, silently and with a clean exit, a file whose first bytes
+# read as an application type (a %PDF header, RTF, PostScript, PK, gzip, ELF,
+# sqlite, ustar at byte 257, CD001 at byte 32769), whatever the file really
+# holds, and a file named like an archive (.zip .gz .tar .7z .xz). It also
+# misses a token across its read boundary: it reads 100000 bytes, then peeks
+# up to 25000 more for a blank line and ends the fragment there if it finds
+# none. So each file is cut into PIECES of at most 48000 bytes content,
+# overlapping by at least 8192 (a string up to 8 KB is whole in one), cut at a
+# newline when one is in reach (so an inline gitleaks:allow stays on its token
+# line), hard otherwise; an empty file is one empty piece. Each piece is
+# written twice, after a filler line of 40 KiB of spaces (it covers every
+# signature offset up to 32769), so that filler and piece are under one read:
+#   named tree    NNNNNN/<real path>, NNNNNN the piece number. The path rules
+#                 of the config, and the path allowlists of a rule, see the
+#                 real name. A piece of an archive-named file is skipped here.
+#   neutral tree  fNNNNNN, the same piece, then a newline and a last line
+#                 holding a planted token. No name can make gitleaks skip it,
+#                 and every piece must be reported on its planted line, so a
+#                 skipped one is a tool error. The path names, one per line,
+#                 are cut the same way (neutral only), so a secret in a file
+#                 name is found.
+#   map file      name NUL planted line NUL newlines before the piece NUL real
+#                 path NUL, per piece (an empty path is a piece of the names).
+# The planted line matches scan-canary, a rule gl_cfg appends to the config
+# copy (so the control does not depend on which rules the config holds).
 gl_fill='
 import os, subprocess, sys, tempfile
-dst, aliasf = sys.argv[1], sys.argv[2]
+dst, ndst, mapf = sys.argv[1:4]
+FILL = b" " * 40960 + b"\n"
+PIECE, OVERLAP, NEAR = 48000, 8192, 40000
+PLANT = b"planted = " + b"scancanary_" + b"Zq7Xv2Kp9Lm4Wn8Rt3Yb6" + b"\n"
+
+
+def cut(data):
+    # (start, end) of the pieces: PIECE bytes at most, each starting OVERLAP
+    # bytes or more before the end of the one before, at a newline when one
+    # is in reach. Each step moves start forward: when there is more to cut,
+    # e is at least s + NEAR + 1, so e - OVERLAP > s.
+    n, s, out = len(data), 0, []
+    while True:
+        e = min(s + PIECE, n)
+        if e < n:
+            i = data.rfind(b"\n", s + NEAR, e)
+            if i >= 0:
+                e = i + 1
+        out.append((s, e))
+        if e >= n:
+            return out
+        lim = e - OVERLAP
+        i = data.rfind(b"\n", s, lim)
+        s = i + 1 if i >= 0 else lim
+
+
 paths = [p for p in sys.stdin.buffer.read().split(b"\0") if p]
-want = set(paths)
-alias = b".gitleaksignore.content"
-while alias in want:
-    alias += b"_"
-open(aliasf, "wb").write(alias)
 ls = subprocess.run(["git", "ls-files", "-s", "-z"], stdout=subprocess.PIPE, check=True).stdout
 index = {}
 for ent in ls.split(b"\0"):
@@ -396,26 +490,51 @@ for p in paths:
     ent = index.get(p)
     if ent and ent[0] in (b"100644", b"100755"):
         todo.append((p, ent[1]))
-if not todo:
-    sys.exit(0)
-with tempfile.TemporaryFile() as req, tempfile.TemporaryFile() as resp:
-    for _, sha in todo:
-        req.write(sha + b"\n")
-    req.seek(0)
-    subprocess.run(["git", "cat-file", "--batch"], stdin=req, stdout=resp, check=True)
-    resp.seek(0)
-    for p, sha in todo:
-        head = resp.readline().split()
-        if len(head) != 3 or head[1] != b"blob":
+FL = FILL.count(b"\n")
+mp = [b"#fill\0%d\0" % FL + b"0\0\0"]
+cnt = [0]
+
+
+def piece(data, real):
+    before, last = 0, 0
+    for st, en in cut(data):
+        before += data.count(b"\n", last, st)
+        last = st
+        body = data[st:en]
+        if len(FILL) + len(body) + 1 + len(PLANT) >= 100000:
             sys.exit(1)
-        size = int(head[2])
-        data = resp.read(size)
-        resp.read(1)
-        name = alias if p == b".gitleaksignore" else p
-        out = os.path.join(os.fsencode(dst), name)
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        with open(out, "wb") as fh:
-            fh.write(data)
+        cnt[0] += 1
+        num = b"%06d" % cnt[0]
+        with open(os.path.join(os.fsencode(ndst), b"f" + num), "wb") as fh:
+            fh.write(FILL + body + b"\n" + PLANT)
+        if real:
+            out = os.path.join(os.fsencode(dst), num, real)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as fh:
+                fh.write(FILL + body)
+        mp.append(b"f" + num + b"\0%d\0%d\0" % (FL + 2 + body.count(b"\n"), before) + real + b"\0")
+
+
+names = b"\n".join(paths)
+open(mapf + ".names", "wb").write(names)
+if paths:
+    piece(names, b"")
+if todo:
+    with tempfile.TemporaryFile() as req, tempfile.TemporaryFile() as resp:
+        for _, sha in todo:
+            req.write(sha + b"\n")
+        req.seek(0)
+        subprocess.run(["git", "cat-file", "--batch"], stdin=req, stdout=resp, check=True)
+        resp.seek(0)
+        for p, sha in todo:
+            head = resp.readline().split()
+            if len(head) != 3 or head[1] != b"blob":
+                sys.exit(1)
+            size = int(head[2])
+            data = resp.read(size)
+            resp.read(1)
+            piece(data, p)
+open(mapf, "wb").write(b"".join(mp))
 '
 # Writes a copy of the gitleaks config ($1 to $2) without the paths key of the
 # global allowlist: [allowlist] and every top-level [[allowlists]] table. The
@@ -564,6 +683,7 @@ out = src
 for a, b in reversed(cuts):
     out = out[:a] + out[b:]
 
+out += "\n[[rules]]\nid = " + DQ + "scan-canary" + DQ + "\nregex = " + chr(39) * 3 + "scancanary_[A-Za-z0-9]{20}" + chr(39) * 3 + "\n"
 cfg = tomllib.loads(out)
 tops = []
 for k, v in cfg.items():
@@ -582,25 +702,78 @@ for t in tops:
         raise ValueError("a global paths key remains")
 open(sys.argv[2], "w", encoding="utf-8").write(out)
 '
-# Turns the gitleaks JSON into "path:line: rule" lines: strips the tree prefix
-# as a plain string (no pattern) and maps the alias back to .gitleaksignore.
+# Turns the two gitleaks reports into "path:line: rule" lines, the union
+# deduplicated by (path, line, rule). argv: named tree, neutral tree, map
+# file, named report, neutral report. Both trees start with the filler, whose
+# line count (first map record) is taken off every reported line; a piece
+# adds the newlines before it. The real path comes from the map through the
+# piece number (the directory of a named file, the name of a neutral one),
+# never from the path gitleaks prints, so a name that is not valid UTF-8 is
+# one finding. A finding of the scan-canary rule on a neutral piece's planted
+# line is the control, not a finding, and is never printed (any other rule on
+# that line is dropped); a piece with no such finding was not read: exit 3,
+# naming its file. A finding in the path names is reported under the path it
+# names, line 0. Output is bytes, the paths as they are.
 gl_parse='
 import json, sys
-root = sys.argv[1].rstrip("/") + "/"
-alias = open(sys.argv[2], "rb").read().decode("utf-8", "surrogateescape")
-for r in json.load(sys.stdin) or []:
+nroot, xroot = sys.argv[1].rstrip("/") + "/", sys.argv[2].rstrip("/") + "/"
+try:
+    ent = open(sys.argv[3], "rb").read().split(b"\0")
+    plant = {}
+    for i in range(0, len(ent) - 3, 4):
+        plant[ent[i].decode()] = (int(ent[i + 1]), int(ent[i + 2]), ent[i + 3].decode("utf-8", "surrogateescape"))
+    fl = plant.pop("#fill", (1,))[0]
+    plist = open(sys.argv[3] + ".names", "rb").read().split(b"\n")
+    named = json.load(open(sys.argv[4])) or []
+    neutral = json.load(open(sys.argv[5])) or []
+except Exception as e:
+    sys.stderr.write("unusable gitleaks output: %r\n" % (e,))
+    sys.exit(3)
+out, seen, planted = [], set(), set()
+def add(f, line, rule):
+    k = (f, line, rule)
+    if k not in seen:
+        seen.add(k)
+        out.append("%s:%s: %s" % k)
+for r in named:
     f = r["File"]
-    if f.startswith(root):
-        f = f[len(root):]
-    if f == alias:
-        f = ".gitleaksignore"
-    print("%s:%s: %s" % (f, r["StartLine"], r["RuleID"]))
+    if f.startswith(nroot):
+        f = f[len(nroot):]
+    key = "f" + f.split("/", 1)[0]
+    if key not in plant or not plant[key][2]:
+        sys.stderr.write("unexpected file in the named tree: %s\n" % f.encode("ascii", "replace").decode())
+        sys.exit(3)
+    pl, nl, real = plant[key]
+    add(real, max(r["StartLine"] - fl, 1) + nl, r["RuleID"])
+for r in neutral:
+    f = r["File"]
+    if f.startswith(xroot):
+        f = f[len(xroot):]
+    if f not in plant:
+        sys.stderr.write("unexpected file in the neutral tree: %s\n" % f)
+        sys.exit(3)
+    pl, nl, real = plant[f]
+    if r["StartLine"] == pl:
+        if r["RuleID"] == "scan-canary":
+            planted.add(f)
+    elif real == "":
+        add(plist[r["StartLine"] - fl + nl - 1].decode("utf-8", "surrogateescape"), 0, r["RuleID"])
+    else:
+        add(real, max(r["StartLine"] - fl, 1) + nl, r["RuleID"])
+missing = sorted({(plant[f][2] or "(the list of path names)") for f in plant if f not in planted})
+if missing:
+    for m in missing:
+        sys.stderr.buffer.write(b"gitleaks did not read: " + m.encode("utf-8", "surrogateescape") + b"\n")
+    sys.exit(3)
+if out:
+    sys.stdout.buffer.write(("\n".join(out) + "\n").encode("utf-8", "surrogateescape"))
 '
 
 py=(); sh=()
 re_py='^#!.*python'
 re_sh='^#!.*[/ ](sh|bash|dash)([[:space:]].*)?$'
 for p in "${files[@]}"; do
+  [ "$secrets" -eq 0 ] || break
   f=$W/$p
   [ -f "$f" ] && [ ! -L "$f" ] || continue
   base=${p##*/}
@@ -634,17 +807,20 @@ fi
 if [ ${#sh[@]} -gt 0 ]; then
   run shellcheck shellcheck --norc -S warning -f gcc -- "${sh[@]}"
 fi
-# gitleaks reads a separate tree of raw blobs (see the header).
+# gitleaks reads two separate trees of raw blobs, the named one and the neutral
+# one (see gl_fill and the header).
 GLDIR=$TMP/gl
-mkdir "$GLDIR" || die "mkdir failed"
-printf "%s" .gitleaksignore.content >"$TMP/gl.alias"
+GLN=$TMP/gln
+mkdir "$GLDIR" "$GLN" || die "mkdir failed"
+: >"$TMP/gl.map"; : >"$TMP/gl.map.names"
 if [ "$mode" = staged ]; then glpaths=("${all[@]}"); else glpaths=("${files[@]}"); fi
 if [ ${#glpaths[@]} -gt 0 ]; then
-  printf '%s\0' "${glpaths[@]}" | python3 -I -c "$gl_fill" "$GLDIR" "$TMP/gl.alias" || die "could not read the index blobs for gitleaks"
+  printf '%s\0' "${glpaths[@]}" | python3 -I -c "$gl_fill" "$GLDIR" "$GLN" "$TMP/gl.map" || die "could not read the index blobs for gitleaks"
 fi
 python3 -I -c "$gl_cfg" "$GL_CONFIG" "$TMP/gl.toml" >/dev/null 2>"$TMP/gl.cerr" ||
   die "setup: cannot make the gitleaks config without its global path allowlist from $GL_CONFIG (needs python 3.11+ tomllib; an [extend] table is refused): $(tail -n 1 "$TMP/gl.cerr")"
 run gitleaks "$GITLEAKS" dir "$GLDIR" --redact --no-banner --no-color --config "$TMP/gl.toml" --gitleaks-ignore-path "$TMP/no-gitleaksignore" -f json -r -
+run gitleaksn "$GITLEAKS" dir "$GLN" --redact --no-banner --no-color --config "$TMP/gl.toml" --gitleaks-ignore-path "$TMP/no-gitleaksignore" -f json -r -
 wait
 
 # Bandit JSON to finding lines on stdout. argv[1] is the NUL-separated list of
@@ -703,7 +879,23 @@ for n in ruff bandit shellcheck gitleaks; do
     fi
     ;;
   gitleaks)
-    lines=$(python3 -I -c "$gl_parse" "$GLDIR" "$TMP/gl.alias" <"$TMP/$n.out" 2>/dev/null)
+    rcn=''
+    [ ! -f "$TMP/gitleaksn.rc" ] || rcn=$(cat "$TMP/gitleaksn.rc")
+    case $rcn in
+    0 | 1) ;;
+    *)
+      echo "== gitleaks: tool error (neutral tree: exit ${rcn:-none}) ==" >&2
+      cat "$TMP/gitleaksn.out" "$TMP/gitleaksn.err" 2>/dev/null >&2
+      toolerr=1
+      continue
+      ;;
+    esac
+    if ! lines=$(python3 -I -c "$gl_parse" "$GLDIR" "$GLN" "$TMP/gl.map" "$TMP/gitleaks.out" "$TMP/gitleaksn.out" 2>"$TMP/gl.perr"); then
+      echo "== gitleaks: tool error (a file was not read, or the output is unusable) ==" >&2
+      cat "$TMP/gl.perr" >&2
+      toolerr=1
+      continue
+    fi
     ;;
   esac
   k=0
@@ -747,14 +939,23 @@ if [ "$mode" = all ]; then
   for key in "${baseorder[@]}"; do
     [ "${hits[$key]}" -eq 0 ] || continue
     IFS=$'\t' read -r t pth cde <<<"$key"
+    [ "$secrets" -eq 0 ] || [ "$t" = gitleaks ] || continue
     echo "stale baseline entry (remove): $t $pth $cde"
   done
 fi
 suffix=''
 [ $known -eq 0 ] || suffix="; $known known (${REL:+$REL/}scan.baseline)"
 if [ $total -gt 0 ]; then
-  echo "scan: $total findings (ruff ${cnt[ruff]}, bandit ${cnt[bandit]}, shellcheck ${cnt[shellcheck]}, gitleaks ${cnt[gitleaks]})$suffix"
+  if [ "$secrets" -eq 1 ]; then
+    echo "scan: $total findings (gitleaks ${cnt[gitleaks]}; secrets only)$suffix"
+  else
+    echo "scan: $total findings (ruff ${cnt[ruff]}, bandit ${cnt[bandit]}, shellcheck ${cnt[shellcheck]}, gitleaks ${cnt[gitleaks]})$suffix"
+  fi
   exit 1
+fi
+if [ "$secrets" -eq 1 ]; then
+  echo "scan: clean (${#files[@]} files${so})$suffix"
+  exit 0
 fi
 echo "scan: clean (${#files[@]} files)$suffix"
 exit 0

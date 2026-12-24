@@ -22,6 +22,10 @@
 # A staged *requirements*.txt prints a reminder to run scan.sh --deps; it does
 # not block.
 # A gates.scan that is not a valid boolean refuses the commit (exit 2).
+# Optional, only where gates.scan is true: gates.scanOnly. Unset: the whole
+# scan. "secrets": scan.sh --staged --secrets, gitleaks alone, for a fork whose
+# own files carry old ruff, bandit or shellcheck findings. Any other value
+# refuses the commit (exit 2). With gates.scan false or unset it does nothing.
 # Bypass for one commit: git commit --no-verify.
 #
 # Second, independent opt-in: the boolean git config key gates.pathCommit.
@@ -105,7 +109,23 @@ fi
 git diff --cached --name-only --diff-filter=ACMRT | grep -Eq '(^|/)[^/]*requirements[^/]*\.txt$' &&
     echo "pre-commit: requirements changed: run scan.sh --deps after installing" >&2
 
-"$scan" --staged
+so=$(git config --get gates.scanOnly 2>/dev/null)
+sorc=$?
+set -- --staged
+if [ "$sorc" -eq 0 ]; then
+    case $so in
+    secrets) set -- --staged --secrets ;;
+    *)
+        echo "pre-commit: refused: gates.scanOnly has the unknown value '$so'; unset it, or set it to secrets" >&2
+        exit 2
+        ;;
+    esac
+elif [ "$sorc" -ne 1 ]; then
+    echo "pre-commit: refused: gates.scanOnly could not be read (git config exit $sorc); unset it, or set it to secrets" >&2
+    exit 2
+fi
+
+"$scan" "$@"
 rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "pre-commit: refused (scan exit $rc); fix it, or bypass once with git commit --no-verify" >&2

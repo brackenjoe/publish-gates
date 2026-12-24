@@ -684,7 +684,7 @@ cmlocale "invalid byte, no xref, C.UTF-8: commit-msg accepts"         0 C.UTF-8 
 # the check reads GIT_INDEX_FILE as git exports it.
 PCD="$TMP/pc"; mkdir -p "$PCD/hooks"
 cp "$HOOKS/pre-commit" "$PCD/hooks/pre-commit"
-printf '#!/bin/sh\necho scanned >>"$PC_SCANLOG"\nexit "${PC_SCANRC:-0}"\n' >"$PCD/scan.sh"
+printf '#!/bin/sh\necho scanned "$@" >>"$PC_SCANLOG"\nexit "${PC_SCANRC:-0}"\n' >"$PCD/scan.sh"
 chmod +x "$PCD/scan.sh" "$PCD/hooks/pre-commit"
 export PC_SCANLOG="$TMP/pc-scan.log"
 PCR="$TMP/pcrepo"
@@ -786,6 +786,43 @@ pcc "scan unset, pathCommit true, -- path: passes"               0 '' "$PCR" -m 
 git -C "$PCR" config gates.scan maybe
 rc=0; err=$(cd "$PCR" && GIT_INDEX_FILE="$PCR/.git/next-index-1.lock" "$PCD/hooks/pre-commit" 2>&1) || rc=$?
 if [ "$rc" -eq 2 ] && printf '%s' "$err" | grep -q 'gates.scan is not a boolean'; then ok "gates.scan malformed still exits 2 with pathCommit true (paths named)"; else bad "gates.scan malformed still exits 2 with pathCommit true" "rc=$rc: $err"; fi
+
+# gates.scanOnly: unset runs the whole scan, "secrets" adds --secrets, anything
+# else refuses (exit 2), and it does nothing unless gates.scan is true.
+git -C "$PCR" config gates.pathCommit false
+git -C "$PCR" config gates.scan true
+so_run() { # so_run NAME WANT_RC WANT_LOG_REGEX WANT_ERR_REGEX
+  local name=$1 want=$2 logre=$3 errre=$4 rc=0 err
+  : >"$PC_SCANLOG"
+  err=$(cd "$PCR" && "$PCD/hooks/pre-commit" 2>&1) || rc=$?
+  if [ "$rc" -ne "$want" ]; then bad "$name" "rc=$rc, want $want: $err"; return; fi
+  if [ -n "$logre" ] && ! grep -Eq -- "$logre" "$PC_SCANLOG"; then bad "$name" "scan log '$(cat "$PC_SCANLOG")' lacks /$logre/"; return; fi
+  if [ -z "$logre" ] && [ -s "$PC_SCANLOG" ]; then bad "$name" "scan ran: $(cat "$PC_SCANLOG")"; return; fi
+  if [ -n "$errre" ] && ! printf '%s' "$err" | grep -Eq -- "$errre"; then bad "$name" "stderr lacks /$errre/: $err"; return; fi
+  ok "$name"
+}
+git -C "$PCR" config --unset gates.scanOnly 2>/dev/null
+so_run "scanOnly unset: scan.sh --staged, no --secrets" 0 '^scanned --staged$' ''
+git -C "$PCR" config gates.scanOnly secrets
+so_run "scanOnly secrets: scan.sh --staged --secrets" 0 '^scanned --staged --secrets$' ''
+git -C "$PCR" config gates.scanOnly all
+so_run "scanOnly with another value: refused, exit 2, scan not run" 2 '' "gates.scanOnly has the unknown value 'all'"
+git -C "$PCR" config gates.scanOnly ''
+so_run "scanOnly empty: refused, exit 2" 2 '' 'unknown value'
+git -C "$PCR" config gates.scanOnly Secrets
+so_run "scanOnly Secrets (case): refused, exit 2" 2 '' 'unknown value'
+git -C "$PCR" config gates.scan false
+git -C "$PCR" config gates.scanOnly bogus
+so_run "gates.scan false, scanOnly bogus: no effect, exit 0, scan not run" 0 '' ''
+git -C "$PCR" config --unset gates.scan
+so_run "gates.scan unset, scanOnly bogus: no effect, exit 0" 0 '' ''
+git -C "$PCR" config gates.scan true
+git -C "$PCR" config gates.scanOnly secrets
+PCENV="PC_SCANRC=1"
+pcc "scanOnly secrets, scan fails: the commit is refused" 1 'refused (scan exit 1)' "$PCR" -m a
+PCENV=""
+git -C "$PCR" config --unset gates.scanOnly
+git -C "$PCR" config --unset gates.scan
 
 # conflicted merge / cherry-pick / revert in the main checkout: git allows no
 # paths on the first two (the hook's own message; the bypass concludes), but a

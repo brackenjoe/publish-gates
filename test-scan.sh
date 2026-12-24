@@ -62,6 +62,14 @@
 #   27 a file bandit cannot analyse (1200-term expression, syntax error): exit 2
 #   28 a killed bandit (no exit status) is exit 2; no .py means no bandit run
 #   29 a newline or CR in a selected path: exit 2 naming it
+#   30 gitleaks dir skips files by their first bytes (%PDF, RTF, PS, PK, gzip,
+#      ELF, sqlite, ustar, CD001) and by archive names (.7z .gz .tar .tar.gz
+#      .xz .zip): a token in each, in .docx and .pdf names, a token in a file
+#      name, after 400 KB, at 100000-byte chunk edges, in an empty, a
+#      no-newline, a CRLF and a NUL file is found with its real path and line;
+#      the clean versions exit 0; controls: bare gitleaks skips them, a scan.sh
+#      without the filler or without the neutral tree fails the same list, and
+#      a scanner stand-in that drops one file is exit 2
 #   8e a tracked .gitleaksignore does not suppress; 9b a secret in a
 #      scan.exclude path is still refused by gitleaks; 10d a malformed
 #      gates.scan refuses the commit; 13h/13i --deps with no arguments searches
@@ -565,7 +573,10 @@ python3 -I -c 'import sys, tomllib
 a = tomllib.load(open(sys.argv[1], "rb"))
 b = tomllib.load(open(sys.argv[2], "rb"))
 a["allowlist"].pop("paths")
-sys.exit(0 if a == b else 1)' "$GATES_GITLEAKS_CONFIG" "$GLV/release.toml" && ok "22s release config: the original minus allowlist.paths" || bad "22s release config" "not the original minus allowlist.paths"
+r = b["rules"].pop()
+if r["id"] != "scan-canary":
+    sys.exit(1)
+sys.exit(0 if a == b else 1)' "$GATES_GITLEAKS_CONFIG" "$GLV/release.toml" && ok "22s release config: the original minus allowlist.paths, plus the scan-canary rule" || bad "22s release config" "not the original minus allowlist.paths"
 
 # 23 --------------------------------------------------------------------
 # --deps must not run a venv that git tracks (its bin/python would run).
@@ -719,6 +730,428 @@ mkrepo; put $'src/a.py\nb.py' "$CLEAN_PY"; commit
 expect "29c through the hook: refused" 1 'newline or carriage return'
 mkrepo; put $'src/a.py\nb.py' "$CLEAN_PY"; commit --no-verify; scan --all
 expect "29d --all: exit 2" 2 'newline or carriage return'
+
+# 30 --------------------------------------------------------------------
+# gitleaks dir skips, with a clean exit, a file whose first bytes read as an
+# application type and a file named like an archive. scan.sh scans a named tree
+# with a filler line in front and a neutral tree (f000001, ...) with a planted
+# token at the end, and a file the planted token does not come back from is a
+# tool error. FXGEN writes the fixtures into $1/fx and prints, per fixture with
+# a token, "path:line: github-pat" (the token tail is $2). With $3 = clean the
+# tokens are left out. Fixture names are the case names.
+FXGEN='
+import os, sys
+root, tail, clean = sys.argv[1], sys.argv[2], sys.argv[3] == "clean"
+tok = ("ghp_" + tail + "\n").encode()
+want = []
+def put(name, pre, plain=False):
+    # the token line is the last line; its line number is pre.count(newline) + 1
+    data = pre + (b"" if clean else tok if not plain else tok[:-1])
+    p = os.path.join(root, "fx", name)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, "wb").write(data)
+    if not clean:
+        want.append("fx/%s:%d: github-pat" % (name, pre.count(b"\n") + 1))
+for name, head in [("pdf.txt", b"%PDF-1.7\n"), ("rtf.txt", b"{\\rtf1\\ansi\n"), ("ps.txt", b"%!PS-Adobe-3.0\n"),
+                   ("pk.txt", b"PK\x03\x04\n"), ("gz.txt", b"\x1f\x8b\x08\n"), ("elf.txt", b"\x7fELF\n"),
+                   ("sqlite.txt", b"SQLite format 3\x00\n"), ("ustar.txt", b"\n" * 257 + b"ustar\n"),
+                   ("iso.txt", b"\n" * 32769 + b"CD001\n")]:
+    put(name, head)
+for ext in ("7z", "gz", "tar", "tar.gz", "xz", "zip", "docx", "pdf"):
+    put("named." + ext, b"plain text\n")
+put("deep/dir/a.zip", b"")
+put("big.txt", b"lorem ipsum dolor sit amet\n" * 15000)
+put("mid_pdf.txt", b"lorem ipsum dolor sit amet\n" * 6000 + b"%PDF-1.7\n")
+put("mid_nul.txt", b"lorem ipsum dolor sit amet\n" * 6000 + b"\x00\x00\x01\x02\x7fELF\n")
+put("nonl.txt", b"first\n", plain=True)
+put("nul.bin", b"\x00\x01\x02\n\x00\x00binary\n")
+put("crlf.txt", b"a\r\nb\r\n")
+put("lf.txt", b"\n")
+# the token start on or near a multiple of 100000 bytes of the named copy
+# (40961 bytes of filler in front of it), and the neutral copy planted line
+for i, start in enumerate((99990, 99999, 100000, 100001, 199990, 200000)):
+    put("chunk_tok_%d.txt" % i, b"a" * (start - 40961 - 1) + b"\n")
+for i, start in enumerate((99999, 100000, 100001, 199999, 200000, 200001)):
+    # data length so that the neutral copy planted line starts at START
+    put("chunk_plant_%d.txt" % i, b"a" * (start - 40962 - len(tok) - 1) + b"\n")
+os.makedirs(os.path.join(root, "fx"), exist_ok=True)
+open(os.path.join(root, "fx", "empty.txt"), "wb").close()
+open(os.path.join(root, "want"), "w").write("\n".join(sorted(want)) + "\n")
+'
+# Same list in a repo of its own: sets R, OUT, RC.
+fxrepo() { # clean|dirty
+  mkrepo
+  python3 -I -c "$FXGEN" "$R" "$SECRET_TAIL" "$1" || { echo "fixture generator failed" >&2; exit 2; }
+  git -C "$R" add fx
+}
+gl_lines() { printf '%s\n' "$OUT" | grep -E ': github-pat$' | sort; }
+fxrepo dirty; scan --staged
+expect "30a --staged: each header, archive name, chunk edge, empty, NUL and no-newline file refused" 1 'scan: [0-9]+ findings' "$SECRET_TAIL"
+if [ "$(gl_lines)" = "$(sort "$R/want" | grep .)" ]; then ok "30b --staged: exactly the expected path:line list ($(wc -l <"$R/want") files)"; else
+  bad "30b --staged: path:line list" "diff: $(diff <(gl_lines) <(sort "$R/want" | grep .) | head -20)"; fi
+git -C "$R" commit -q --no-verify -m fx; scan --all
+if [ "$(gl_lines)" = "$(sort "$R/want" | grep .)" ]; then ok "30c --all: the same path:line list"; else
+  bad "30c --all: path:line list" "diff: $(diff <(gl_lines) <(sort "$R/want" | grep .) | head -20)"; fi
+fxrepo clean; scan --staged
+expect "30d the same files without the token: --staged clean" 0 'scan: clean'
+git -C "$R" commit -q --no-verify -m fx; scan --all
+expect "30e the same files without the token: --all clean" 0 'scan: clean'
+# A token in a file name: reported under that path, line 0, the content clean.
+mkrepo; put "note_ghp_${SECRET_TAIL}.txt" $'harmless\n'; scan --staged
+expect "30f token in a file name: found under the path, line 0" 1 "note_ghp_[A-Za-z0-9]+\\.txt:0: github-pat"
+mkrepo; put "dir_ghp_${SECRET_TAIL}/zip.zip" $'harmless\n'; scan --staged
+expect "30g token in a directory name, file named .zip: found under the path, line 0" 1 "dir_ghp_[A-Za-z0-9]+/zip\\.zip:0: github-pat"
+# Control: bare gitleaks dir still skips these files (if it stops, the fault
+# this guards against is gone and the filler can be reconsidered).
+FXC=$TMP/fxc; mkdir "$FXC"; python3 -I -c "$FXGEN" "$FXC" "$SECRET_TAIL" dirty
+CNT=$("$GATES_GITLEAKS" dir "$FXC/fx" --config "$GATES_GITLEAKS_CONFIG" --no-banner --no-color --redact -f json -r - 2>/dev/null | python3 -I -c 'import json,sys; print(len({r["File"] for r in json.load(sys.stdin) or []}))')
+NF=$(grep -c . "$FXC/want")
+if [ "${CNT:-0}" -lt "$NF" ]; then ok "30h control: bare gitleaks dir reports $CNT of $NF of these files (the skip is real)"; else
+  bad "30h control" "bare gitleaks reported $CNT of $NF; the skip it guards against is not reproduced"; fi
+# Negative control: with the filler taken out of a copy of scan.sh the same
+# fixtures fail (a skipped file is exit 2 or a missed finding).
+fxrepo dirty
+sed -i 's/^FILL = b" " \* 40960 + b"\\n"$/FILL = b""/' "$R/tools/scan.sh"
+grep -q '^FILL = b""$' "$R/tools/scan.sh" || bad "30i control patch" "the filler line was not found in scan.sh"
+scan --staged
+expect "30i control: no filler: exit 2 naming the skipped files, not the plain ones" 2 'gitleaks did not read: fx/pdf\.txt' 'did not read: fx/(big|lf|crlf)\.txt'
+# Negative control: neutral tree not scanned: some fixtures are missed.
+fxrepo dirty
+sed -i 's/^run gitleaksn /true /' "$R/tools/scan.sh"
+grep -q '^true "\$GITLEAKS" dir "\$GLN"' "$R/tools/scan.sh" || bad "30j control patch" "the neutral-run line was not found in scan.sh"
+scan --staged
+expect "30j control: the neutral tree not scanned: exit 2, not a clean or partial list" 2 'tool error \(neutral tree' 'scan: [0-9]+ findings|scan: clean'
+# A scanner stand-in that reports nothing for one file of the neutral tree.
+cat >"$TMP/gl-drop" <<EOF
+#!/bin/bash
+out=\$("$GATES_GITLEAKS" "\$@"); rc=\$?
+printf '%s' "\$out" | python3 -I -c 'import json,sys
+d = json.load(sys.stdin) or []
+print(json.dumps([r for r in d if not r["File"].endswith("/f000002")]))'
+exit \$rc
+EOF
+chmod +x "$TMP/gl-drop"
+fxrepo dirty
+OUT=$(cd "$R" && GATES_GITLEAKS="$TMP/gl-drop" ./tools/scan.sh --staged 2>&1); RC=$?
+expect "30k a scanner that reports nothing for one file: exit 2 naming it" 2 'gitleaks did not read: fx/' 'scan: [0-9]+ findings'
+# Same, a stand-in that drops the names file.
+sed -i 's#/f000002#/f000001#' "$TMP/gl-drop"
+OUT=$(cd "$R" && GATES_GITLEAKS="$TMP/gl-drop" ./tools/scan.sh --staged 2>&1); RC=$?
+expect "30l a scanner that reports nothing for the path-name list: exit 2" 2 'gitleaks did not read: .*path names'
+# Inline gitleaks:allow still suppresses; a line number is the real one.
+mkrepo; put a.pdf $'%PDF-1.4\n'"x = \"ghp_${SECRET_TAIL}\" # gitleaks:allow"$'\n'; scan --staged
+expect "30m a gitleaks:allow line in a %PDF-headed file is still allowed" 0 'scan: clean'
+
+# 31 --------------------------------------------------------------------
+# gitleaks reads 100000 bytes, then peeks up to 25000 more for a blank line, and
+# a token across that offset is not seen. The neutral tree holds pieces of the
+# files, so there is no boundary. PCGEN writes, into $1/pc: single-line and
+# 120-byte-line files with a token starting at every offset from 60 bytes
+# before to 5 after each of 48000, 100000, 125000, 200000, 250000, the same
+# minus 40961 and each cut the piece code makes (one file per start offset, the
+# tokens of a file far apart), a 300 KB line with a token in the middle, PEM
+# blocks across cuts, a file whose every line is allowed, a clean 1 MB file of
+# long lines. It prints the want list "path:line: rule" to $1/want, and for the
+# allowed file a second copy without the allow marks to $1/pc2.
+cat >"$TMP/pcgen.py" <<'PY'
+import os, re, sys
+root, tail, clean = sys.argv[1], sys.argv[2], sys.argv[3] == "clean"
+scan = open(sys.argv[4], encoding="utf-8").read()
+m = re.search(r"^def cut\(data\):.*?\n\n\n", scan, re.S | re.M)
+PIECE, OVERLAP, NEAR = 48000, 8192, 40000
+exec(m.group(0))
+tok = b"ghp_" + tail.encode()
+want = []
+CEN = [48000, 100000, 125000, 200000, 250000]
+CEN = CEN + [c - 40961 for c in CEN] + [150000]
+
+
+def write(name, data):
+    p = os.path.join(root, "pc", name)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    open(p, "wb").write(data)
+
+
+def body(n, line):
+    if line is None:
+        return bytearray(b"x" * (n - 1) + b"\n")
+    return bytearray((b"x" * (line - 1) + b"\n") * (n // line))
+
+
+def groups(xs, sep):
+    gs = []
+    for x in sorted(set(xs)):
+        for g in gs:
+            if x - g[-1] > sep:
+                g.append(x)
+                break
+        else:
+            gs.append([x])
+    return gs
+
+
+# one token per file, at every cut of a single 330 KB line (hard cuts), a few offsets each
+base = body(330000, None)
+xs = []
+for st, en in cut(bytes(base)):
+    xs += [st, en]
+for x in sorted(set(x for x in xs if 100 < x < len(base) - 100)):
+    for d in (-39, -20, -1, 2, 5):
+        data = bytearray(base)
+        data[x + d:x + d + len(tok)] = tok
+        write("one_%d_%d.txt" % (x, d), bytes(data) if not clean else bytes(base))
+        want.append("pc/one_%d_%d.txt:1: github-pat" % (x, d))
+# the read-boundary offsets, every start from -60 to +5, tokens on lines of their own
+for d in range(-60, 6):
+    for gi, g in enumerate(groups(CEN, 100)):
+        data = bytearray(base)
+        pos = [x + d for x in g]
+        for a_, b_ in zip(pos, pos[1:]):
+            data[(a_ + len(tok) + b_) // 2] = 10
+        for p in pos:
+            data[p:p + len(tok)] = tok
+        name = "ml_%d_%d.txt" % (d, gi)
+        write(name, bytes(data) if not clean else bytes(base))
+        want += ["pc/%s:%d: github-pat" % (name, data[:p].count(b"\n") + 1) for p in pos]
+# 120-byte lines, tokens on lines of their own, at the cuts the piece code makes
+base = body(330000, 120)
+xs = list(CEN)
+for st, en in cut(bytes(base)):
+    xs += [st, en]
+xs = [x for x in xs if 100 < x < len(base) - 100]
+for d in range(-60, 6):
+    for gi, g in enumerate(groups(xs, 130)):
+        data = bytearray(base)
+        for x in g:
+            p = x + d
+            if b"\n" in data[p:p + len(tok)]:
+                continue
+            data[p:p + len(tok)] = tok
+            want.append("pc/l120_%d_%d.txt:%d: github-pat" % (d, gi, data[:p].count(b"\n") + 1))
+        write("l120_%d_%d.txt" % (d, gi), bytes(data) if not clean else bytes(base))
+# 300 KB single line, token in the middle
+data = body(300000, None)
+data[150000:150000 + len(tok)] = tok
+write("single300k.txt", bytes(data) if not clean else bytes(body(300000, None)))
+want.append("pc/single300k.txt:1: github-pat")
+# a PEM private key block of about 3300 bytes across cuts
+import base64, hashlib
+def pem():
+    raw = b"".join(hashlib.sha256(b"%d" % i).digest() for i in range(75))
+    b64 = base64.b64encode(raw)
+    ls = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return ("-----BEGIN " + "PRIVATE KEY-----\n").encode() + b"\n".join(ls) + b"\n" + ("-----END " + "PRIVATE KEY-----\n").encode()
+P = pem()
+base = body(330000, 120)
+for k, (st, en) in enumerate(cut(bytes(base))[:5]):
+    for off in (len(P) // 2, 150, len(P) - 150):
+        at = (en - off) // 120 * 120
+        data = bytearray(base)
+        data[at:at + len(P)] = P
+        fin = cut(bytes(data))
+        if not any(a < at + len(P) and at < b and (b < at + len(P) and b > at) for a, b in fin):
+            sys.exit("PEM not across a cut: %d %d" % (k, off))
+        name = "pem_%d_%d.txt" % (k, off)
+        write(name, bytes(data) if not clean else bytes(base))
+        want.append("pc/%s:%d: private-key" % (name, data[:at].count(b"\n") + 1))
+# inline allow on every line: allowed, and the same lines without the mark found
+lines = []
+for i in range(3000):
+    lines.append(b"v%04d = " % i + tok + b" # gitleaks:allow\n")
+write("allowed.txt", b"".join(lines))
+os.makedirs(os.path.join(root, "pc2"), exist_ok=True)
+open(os.path.join(root, "pc2", "plain.txt"), "wb").write(b"".join(l.replace(b" # gitleaks:allow", b"") for l in lines))
+open(os.path.join(root, "nallow"), "w").write("3000\n")
+# a clean 1 MB file of long lines
+write("clean1m.txt", (b"lorem ipsum dolor sit amet " * 200 + b"\n") * 190)
+open(os.path.join(root, "want"), "w").write("\n".join(sorted(want if not clean else [])) + "\n")
+PY
+PCX=$TMP/pcx; PCC=$TMP/pcc; mkdir "$PCX" "$PCC"
+python3 -I "$TMP/pcgen.py" "$PCX" "$SECRET_TAIL" dirty "$SELF/scan.sh" || { echo "piece fixture generator failed" >&2; exit 2; }
+python3 -I "$TMP/pcgen.py" "$PCC" "$SECRET_TAIL" clean "$SELF/scan.sh" || { echo "piece fixture generator failed" >&2; exit 2; }
+# pcrepo SRC [skip...]: a fresh repo holding SRC/pc except the named files, staged; R/want is SRC/want
+pcrepo() {
+  local src=$1 f; shift
+  mkrepo
+  mkdir "$R/pc"
+  for f in "$src"/pc/*; do
+    case ${f##*/} in "$@") continue ;; esac
+    cp "$f" "$R/pc/"
+  done
+  cp "$src/want" "$R/want"
+  git -C "$R" add pc
+}
+pc_lines() { printf '%s\n' "$OUT" | grep -E ': (github-pat|private-key)$' | sort; }
+pcrepo "$PCX" allowed.txt clean1m.txt; scan --staged
+if [ "$(pc_lines)" = "$(sort "$R/want" | grep .)" ]; then ok "31a a token at every offset around each read boundary and piece cut, a 300 KB line, PEM blocks across cuts: each found at its line ($(grep -c . "$R/want") findings)"; else
+  bad "31a straddling tokens" "diff: $(diff <(pc_lines) <(sort "$R/want" | grep .) | head -10 | cut -c1-120)"; fi
+expect "31a2 exit 1, no token text printed" 1 'scan: [0-9]+ findings' "$SECRET_TAIL"
+pcrepo "$PCC"; scan --staged
+expect "31b the same files without tokens, an all-allowed file and a clean 1 MB file of long lines: exit 0" 0 'scan: clean'
+mkrepo; mkdir "$R/pc"; cp "$PCX/pc/allowed.txt" "$R/pc/"; git -C "$R" add pc; scan --staged
+expect "31c gitleaks:allow on 3000 lines across every cut: still allowed" 0 'scan: clean'
+mkrepo; mkdir "$R/pc"; cp "$PCX/pc2/plain.txt" "$R/pc/"; git -C "$R" add pc; scan --staged
+if [ "$(printf '%s\n' "$OUT" | grep -c '^pc/plain\.txt:[0-9]*: github-pat')" -eq 3000 ]; then ok "31d the same 3000 lines without the allow mark: all 3000 found"; else bad "31d" "not 3000 findings: $(printf '%s\n' "$OUT" | grep -c plain)"; fi
+# Negative control: whole files in the neutral tree (a copy of scan.sh with pieces as big as the
+# file and no size assertion): the tokens across the read boundary are missed.
+pcrepo "$PCX" allowed.txt clean1m.txt
+sed -i 's/^PIECE, OVERLAP, NEAR = 48000, 8192, 40000$/PIECE, OVERLAP, NEAR = 10**9, 8192, 40000/; s/ >= 100000:$/ >= 10**9:/' "$R/tools/scan.sh"
+grep -q '10\*\*9, 8192' "$R/tools/scan.sh" || bad "31e control patch" "the piece size line was not found in scan.sh"
+scan --staged
+if [ "$RC" -eq 1 ] && [ "$(pc_lines)" != "$(sort "$R/want" | grep .)" ]; then ok "31e control: whole files in the neutral tree miss tokens ($(pc_lines | wc -l) of $(grep -c . "$R/want") found)"; else
+  bad "31e control" "rc=$RC; the full list was found with whole files, so the test proves nothing"; fi
+
+# 32 --------------------------------------------------------------------
+# --secrets: gitleaks alone. For forks whose own files carry old ruff, bandit
+# and shellcheck findings.
+LINTED_PY=$'import subprocess\n\n\ndef f(cmd):\n    subprocess.call(cmd, shell=True)\n    print(undefined_name)\n'
+mkrepo; put a.py "$LINTED_PY"; put b.sh "$BAD_SH"; scan --staged
+expect "32a0 control: the same files without --secrets are refused" 1 'scan: [0-9]+ findings \(ruff'
+scan --staged --secrets
+expect "32a a file with a bandit, a ruff and a shellcheck finding: --secrets passes" 0 'scan: clean \(2 files, secrets only\)'
+scan --secrets
+expect "32a2 --secrets alone is --staged" 0 'scan: clean \(2 files, secrets only\)'
+git -C "$R" commit -q --no-verify -m x; scan --all --secrets
+expect "32a3 --all --secrets: the committed findings are not looked for" 0 'scan: clean \(.* files, secrets only\)'
+mkrepo; put notes.txt "token = \"ghp_${SECRET_TAIL}\""$'\n'; put a.py "$LINTED_PY"; scan --staged --secrets
+expect "32b a token: refused, path and line, the secret not printed" 1 'notes\.txt:1: github-pat' "$SECRET_TAIL"
+expect "32b2 the last line names what ran" 1 'scan: 1 findings \(gitleaks 1; secrets only\)' 'ruff|bandit'
+git -C "$R" commit -q --no-verify -m x; scan --all --secrets
+expect "32b3 --all --secrets: the token is found" 1 'scan: 1 findings \(gitleaks 1; secrets only\)'
+OUT=$(cd "$R" && git rm -q --cached a.py notes.txt 2>&1 && git commit -q --no-verify -m y && "$R/tools/scan.sh" --staged --secrets 2>&1); RC=$?
+expect "32b4 a commit of deletions only: clean (0 files, secrets only)" 0 'scan: clean \(0 files, secrets only\)'
+# no venv, no ruff or bandit: not an error here, an error without --secrets
+mkrepo; put notes.txt $'harmless\n'
+OUT=$(cd "$R" && GATES_SCAN_VENV="$TMP/no-venv" ./tools/scan.sh --staged --secrets 2>&1); RC=$?
+expect "32c no scanner venv: --secrets works" 0 'secrets only'
+OUT=$(cd "$R" && GATES_SCAN_VENV="$TMP/no-venv" ./tools/scan.sh --staged 2>&1); RC=$?
+expect "32c2 no scanner venv, no --secrets: exit 2" 2 'setup: missing ruff'
+OUT=$(cd "$R" && PATH=/usr/bin:/bin GATES_SCAN_VENV="$TMP/no-venv" ./tools/scan.sh --staged --secrets 2>&1); RC=$?
+if command -v shellcheck | grep -q '^/usr/\(local/\)\?bin/\|^/bin/'; then expect "32c3 --secrets does not need shellcheck on PATH either" 0 'secrets only'; fi
+# gitleaks still required
+OUT=$(cd "$R" && GATES_GITLEAKS="$TMP/no-gitleaks" ./tools/scan.sh --staged --secrets 2>&1); RC=$?
+expect "32d missing gitleaks: exit 2" 2 'setup: gitleaks not found'
+OUT=$(cd "$R" && GATES_GITLEAKS_CONFIG="$TMP/no-config.toml" ./tools/scan.sh --staged --secrets 2>&1); RC=$?
+expect "32d2 missing gitleaks config: exit 2" 2 'setup: gitleaks config not found'
+# a piece gitleaks does not report is still exit 2
+cat >"$TMP/gl-drop2" <<EOF
+#!/bin/bash
+out=\$("$GATES_GITLEAKS" "\$@"); rc=\$?
+printf '%s' "\$out" | python3 -I -c 'import json,sys
+d = json.load(sys.stdin) or []
+print(json.dumps([r for r in d if not r["File"].endswith("/f000002")]))'
+exit \$rc
+EOF
+chmod +x "$TMP/gl-drop2"
+mkrepo; put a.txt $'one\n'; put b.txt $'two\n'
+OUT=$(cd "$R" && GATES_GITLEAKS="$TMP/gl-drop2" ./tools/scan.sh --staged --secrets 2>&1); RC=$?
+expect "32e a scanner that reports nothing for one piece: exit 2 naming it" 2 'gitleaks did not read: [ab]\.txt' 'secrets only'
+# --deps takes no --secrets
+scan --secrets --deps
+expect "32f --secrets --deps: usage error" 2 'usage: scan.sh'
+scan --deps --secrets
+expect "32f2 --deps --secrets: usage error" 2 'usage: scan.sh'
+# stale baseline notes: only gitleaks entries in this mode
+mkrepo
+printf 'ruff%sgone.py%sF821%sfixed since\ngitleaks%sgone.txt%sgithub-pat%sfixed since\n' "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" "$TAB" >"$R/tools/scan.baseline"
+git -C "$R" add tools/scan.baseline; put a.py "$CLEAN_PY"; commit
+scan --all --secrets
+expect "32g --all --secrets: a stale gitleaks entry is listed, a stale ruff entry is not" 0 'stale baseline entry \(remove\): gitleaks gone\.txt' 'ruff gone'
+scan --all
+expect "32g2 --all: both are listed" 0 'stale baseline entry \(remove\): ruff gone\.py'
+
+# 33 --------------------------------------------------------------------
+# Rules with a path (hashicorp-tf-password, kubernetes-secret-yaml) never match
+# the neutral tree, which has no real names, so the named tree is pieces too:
+# NNNNNN/<real path>. PNGEN writes a .tf and a .yaml, each starting with a PDF
+# header, with a password line / a Secret block starting 55 bytes before to 3
+# after each read boundary of the whole file and each cut of the piece code.
+cat >"$TMP/pngen.py" <<'PY'
+import os, re, sys
+root, rnd, clean, script = sys.argv[1], sys.argv[2], sys.argv[3] == "clean", sys.argv[4]
+m = re.search(r"^def cut\(data\):.*?\n\n\n", open(script, encoding="utf-8").read(), re.S | re.M)
+PIECE, OVERLAP, NEAR = 48000, 8192, 40000
+exec(m.group(0))
+HEAD = b"%PDF-1.7\n"
+TF = b' administrator_login_password = "' + rnd[:14].encode() + b'" \n'
+YA = b"\nkind: Secret\ndata:\n  k: " + rnd[14:54].encode() + b"\n"
+want = []
+N = 270000
+CEN = [48000, 100000, 125000, 200000, 250000]
+CEN = CEN + [c - 40961 for c in CEN]
+base = bytearray(HEAD + (b"x" * 119 + b"\n") * (N // 120))
+xs = list(CEN) + [x for st, en in cut(bytes(base)) for x in (st, en)]
+xs = [x for x in xs if 200 < x < N - 200]
+gs = []
+for x in sorted(set(xs)):
+    for g in gs:
+        if x - g[-1] > 400:
+            g.append(x)
+            break
+    else:
+        gs.append([x])
+os.makedirs(os.path.join(root, "pn"), exist_ok=True)
+for kind, ext, tok, rule in (("tf", "tf", TF, "hashicorp-tf-password"), ("ya", "yaml", YA, "kubernetes-secret-yaml")):
+    for d in (-55, -30, -10, -2, 3):
+        for gi, g in enumerate(gs):
+            data = bytearray(base)
+            lines = []
+            for x in g:
+                p = x + d
+                data[p:p + len(tok)] = tok
+                lines.append(data[:p + (1 if kind == "ya" else 0)].count(b"\n") + 1)
+            name = "pn/%s_%d_%d.%s" % (kind, d, gi, ext)
+            open(os.path.join(root, name), "wb").write(bytes(base) if clean else bytes(data))
+            if not clean:
+                want += ["%s:%d: %s" % (name, ln, rule) for ln in lines]
+open(os.path.join(root, "want"), "w").write("\n".join(sorted(want)) + "\n")
+PY
+RND=$(head -c 200 /dev/urandom | base64 -w0 | tr -dc 'a-z0-9' | head -c 60)
+[ ${#RND} -eq 60 ] || { echo "could not make test text" >&2; exit 2; }
+PND=$TMP/pnd; PNC=$TMP/pnc; mkdir "$PND" "$PNC"
+python3 -I "$TMP/pngen.py" "$PND" "$RND" dirty "$SELF/scan.sh" || { echo "path-rule fixture generator failed" >&2; exit 2; }
+python3 -I "$TMP/pngen.py" "$PNC" "$RND" clean "$SELF/scan.sh" || { echo "path-rule fixture generator failed" >&2; exit 2; }
+pnrepo() { mkrepo; mkdir "$R/pn"; cp "$1"/pn/* "$R/pn/"; cp "$1/want" "$R/want"; git -C "$R" add pn; }
+pn_lines() { printf '%s\n' "$OUT" | grep -E ': (hashicorp-tf-password|kubernetes-secret-yaml)$' | sort; }
+pnrepo "$PND"; scan --staged --secrets
+if [ "$(pn_lines)" = "$(sort "$R/want" | grep .)" ]; then ok "33a path-rule secrets in PDF-headed .tf and .yaml files across the read boundary and every cut: each found at its line ($(grep -c . "$R/want"))"; else
+  bad "33a path-rule fixtures" "diff: $(diff <(pn_lines) <(sort "$R/want" | grep .) | head -8 | cut -c1-120)"; fi
+pnrepo "$PNC"; scan --staged
+expect "33b the same files without the secrets: clean" 0 'scan: clean'
+# Mutations: without the named findings, or without the filler in the named copy alone, the list is short.
+pnrepo "$PND"; sed -i 's/^for r in named:$/for r in []:/' "$R/tools/scan.sh"
+grep -q '^for r in \[\]:$' "$R/tools/scan.sh" || bad "33c patch" "the named loop was not found"
+scan --staged --secrets
+if [ "$(pn_lines)" != "$(sort "$R/want" | grep .)" ]; then ok "33c control: named findings dropped: the list is short ($(pn_lines | wc -l) of $(grep -c . "$R/want"))"; else bad "33c control" "the full list was found without the named tree"; fi
+pnrepo "$PND"; sed -i 's/^                fh.write(FILL + body)$/                fh.write(body)/' "$R/tools/scan.sh"
+grep -q '^                fh.write(body)$' "$R/tools/scan.sh" || bad "33d patch" "the named write was not found"
+scan --staged --secrets
+if [ "$(pn_lines)" != "$(sort "$R/want" | grep .)" ]; then ok "33d control: filler out of the named copy alone: the list differs ($(pn_lines | wc -l) of $(grep -c . "$R/want"))"; else bad "33d control" "the full list was found without the named filler"; fi
+# A file name that is not valid UTF-8: one finding, no traceback, in either locale.
+mkrepo; NAME=$(printf 'caf\351.txt'); printf 'token = "ghp_%s"\n' "$SECRET_TAIL" >"$R/$NAME"; git -C "$R" add -- "$NAME"
+for loc in C.UTF-8 en_US.UTF-8 C; do
+  OUT=$(cd "$R" && LC_ALL=$loc ./tools/scan.sh --staged 2>&1); RC=$?
+  expect "33e a non-UTF-8 file name under $loc: exit 1, one finding, no traceback" 1 'scan: 1 findings' 'Traceback|Error'
+  [ "$(printf '%s\n' "$OUT" | grep -c ':1: github-pat')" -eq 1 ] || bad "33e $loc" "not exactly one finding line: $OUT"
+done
+# The piece counter is linear: four times the file takes about four times the CPU time (a count from the
+# start for every piece took about sixteen times). A ratio, so that a slow or busy machine does not fail it.
+mkrepo
+for k in 700 2800; do python3 -I -c 'import sys
+sys.stdout.buffer.write((b"lorem ipsum dolor sit amet, consectetur adipiscing elit\n" * 200 + b"\n") * int(sys.argv[1]))' "$k" >"$R/big$k.txt"; done
+git -C "$R" add big700.txt big2800.txt
+sed -n "/^gl_fill='/,/^'\$/p" "$SELF/scan.sh" | sed '1d;$d' >"$TMP/glfill.py"
+ratio=$(cd "$R" && python3 -I -c 'import os, resource, subprocess, sys
+fill, tmp = sys.argv[1:3]
+used = []
+for k in ("700", "2800"):
+    a, b = (os.path.join(tmp, x + k) for x in ("bn", "bx"))
+    os.mkdir(a); os.mkdir(b)
+    r0 = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
+    subprocess.run([sys.executable, "-I", fill, a, b, os.path.join(tmp, "bmap" + k)], input=b"big%s.txt\0" % k.encode(), check=True)
+    used.append(resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - r0)
+print("%.1f" % (used[1] / max(used[0], 0.001)))' "$TMP/glfill.py" "$TMP"); frc=$?
+if [ "$frc" -eq 0 ] && awk -v e="$ratio" 'BEGIN{exit !(e < 9)}'; then ok "33f four times the file is cut in $ratio times the CPU time (limit 9)"; else bad "33f fill time" "rc=$frc, ratio $ratio"; fi
 
 # timing (information only) ----------------------------------------------
 mkrepo

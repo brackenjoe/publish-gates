@@ -14,7 +14,7 @@ bypassed by someone who means to.
 
 | gate | runs | what it stops |
 |---|---|---|
-| `scan.sh` | by hand, or from `git-hooks/pre-commit` on `git commit` | syntax errors and undefined names (ruff), insecure Python patterns (bandit), shell mistakes (shellcheck) and secret shapes (gitleaks) in the files being committed |
+| `scan.sh` | by hand, or from `git-hooks/pre-commit` on `git commit` | syntax errors and undefined names (ruff), insecure Python patterns (bandit), shell mistakes (shellcheck) and secret shapes (gitleaks) in the files being committed; `--secrets` runs gitleaks alone |
 | `git-hooks/pre-commit` | on `git commit`, in repos that opt in with `gates.scan true`, `gates.pathCommit true` or both | a commit that `scan.sh --staged` finds something in; and, with `gates.pathCommit`, a commit in the main checkout that names no paths, which would take whatever is staged, including what someone else staged in a checkout several people or agents share |
 | `git-hooks/commit-msg` | on `git commit` in a private repo | a message holding `owner/repo#N`, `owner/repo@sha` or a github.com issue, pull, commit or discussions URL: GitHub posts the commit's title on that public item's timeline, which leaks a private repo's history one line at a time |
 | `git-hooks/pre-push` | on every `git push` to github.com | the same cross-references in any commit being pushed, unless the target repo is known public (the gate behind `commit-msg`, which git skips for `-n`, cherry-pick, rebase and `am`); and any push to a GitHub repo that is not known private, unless `GATES_PUBLIC_PUSH_OK=yes` is on the command |
@@ -85,6 +85,7 @@ origin. Everything else is opt-in by git config:
 
     git config --global --add gates.privateRepo OWNER/REPO    # once per private repo
     git config gates.scan true                                # in each repo to scan
+    git config gates.scanOnly secrets                         # optional: gitleaks alone
     git config gates.pathCommit true                          # in each shared checkout
 
 `gates.privateRepo` is read with `git config --get-all`, so a local entry
@@ -96,19 +97,25 @@ list with `git config --get-all gates.privateRepo`: a second `git config
 `gates.scan` is read from the repo being committed in; a worktree shares
 its main checkout's local config. A value that is not a boolean refuses the
 commit rather than passing it. `gates.pathCommit` is read the same way and
-is independent of `gates.scan`.
+is independent of `gates.scan`. `gates.scanOnly secrets` makes the hook run
+`scan.sh --staged --secrets`, for a repo with old linter findings in files
+you touch; any other value refuses the commit, and it does nothing unless
+`gates.scan` is true.
 
 ## scan.sh
 
     scan.sh [--staged]            default: what the pre-commit hook runs
     scan.sh --all [-v|--verbose]  every tracked file; -v also prints known findings
+    scan.sh [--staged|--all] --secrets
+                                  gitleaks alone: no ruff, bandit or shellcheck,
+                                  and no scanner venv needed
     scan.sh --deps [VENV_DIR...]  pip-audit the venvs (needs network)
 
 Exit 0 clean, 1 findings, 2 usage or setup error (a tool or config missing,
 under `--deps` any venv skipped) or a scan that did not complete: a scanner
-that started and recorded no exit status, bandit reporting an error for a
-file or not analysing one it was given, or a selected path whose name holds a
-newline or carriage return.
+that started and recorded no exit status, gitleaks did not read a file,
+bandit reporting an error for a file or not analysing one it was given, or a
+selected path whose name holds a newline or carriage return.
 
 `--staged` and `--all` are offline and scan the **index**, not the working
 tree: for the linters the selected paths are exported with `git checkout-index`
@@ -123,7 +130,7 @@ extensionless file whose shebang ends in sh, bash or dash.
 | ruff | `--isolated`, only E9, F63, F7, F82: syntax errors and undefined names |
 | bandit | medium and higher severity and confidence, over every selected Python file: its default excludes (`.git` anywhere in a path, so `.github/` and `.githooks/`, `.tox`, `__pycache__` and the like) are switched off, and a file it errors on or leaves out of its report is a tool error. bandit parses with the scanner venv's Python, so a file using newer syntax than that Python (or Python 2) cannot pass: rebuild the venv on a newer Python, or list the file in `scan.exclude` |
 | shellcheck | `--norc`, warning and higher |
-| gitleaks | every selected file, not only Python and shell, read as the raw blob in the index, so no `.gitattributes` (`-diff`, `binary`, an encoding) can hide one; whole files, so a secret already in a file you modify is reported too; `--redact`, so a found secret is never printed. The config's global path allowlist (the release config skips `node_modules/`, some `vendor/` trees, lock files and image-named files) is dropped from a temporary copy, so those files are read too, and a secret in a dependency tree you commit is reported; the content allowlists and each rule's own allowlists stay, and a config with an `[extend]` table is refused (exit 2), since it would bring a base allowlist back. Under `--staged`, `scan.exclude` does not apply to it, so a commit made only of excluded files, or only of type changes, still gets the secret scan |
+| gitleaks | every selected file, not only Python and shell, read as the raw blob in the index, so no `.gitattributes` (`-diff`, `binary`, an encoding) can hide one; whole files, so a secret already in a file you modify is reported too; `--redact`, so a found secret is never printed, except one in a file name, since the path is printed. The config's global path allowlist (the release config skips `node_modules/`, some `vendor/` trees, lock files and image-named files) is dropped from a temporary copy, so those files are read too, and a secret in a dependency tree you commit is reported; the content allowlists and each rule's own allowlists stay, and a config with an `[extend]` table is refused (exit 2), since it would bring a base allowlist back. Under `--staged`, `scan.exclude` does not apply to it, so a commit made only of excluded files, or only of type changes, still gets the secret scan. gitleaks itself skips a file that starts like a PDF, zip or other application type, or is named like an archive, and misses a token across its 100000-byte read boundary. So each file is cut into overlapping pieces of at most 48000 bytes (at line ends where possible), each after a blank filler line, and gitleaks runs over them twice: once as `NNNNNN/<real path>`, so the rules that look at a path (terraform, yaml) see the name, and once under neutral names, where each piece ends in a planted token that must be reported, or the run is a tool error naming the file. A secret in a file name is found too. Because the neutral copy has no path, a rule's own path allowlist does not hold: a token in a file the rule would skip by path is reported; its content allowlists stay. A file that itself contains `scancanary_` and 20 letters or digits is reported as rule `scan-canary`. Not found: an encoded secret (gitleaks decodes some base64, not reliably), a compressed or split one, or one longer than 8 KB across a cut. Temp space is about 5 times the size of a large file, and at least 80 KB for each file |
 
 Every linter ignores config files in the scanned tree (`pyproject.toml`,
 `ruff.toml`, `.shellcheckrc`, `.bandit`, `.gitleaks.toml`, `.gitleaksignore`).
@@ -160,7 +167,8 @@ ones) are named as not audited and do not change the exit.
 
 Runs the `scan.sh` beside its own directory (this clone's, not one in the
 repo being committed in) with `--staged`, against the index of the repo
-being committed in, when that repo has `gates.scan true`. Unset or false,
+being committed in, when that repo has `gates.scan true` (with
+`--secrets` too where `gates.scanOnly` is `secrets`). Unset or false,
 it exits 0 silently; any other value refuses the commit. Refuses the commit
 on a finding (exit 1) or when the scanner is not set up (exit 2, with the
 rebuild line). A staged `*requirements*.txt` prints a reminder to run
@@ -450,7 +458,7 @@ stdout stays one word.
 ## Tests
 
     ./test-scan.sh             # scan.sh and pre-commit, in temp repos with the real linters
-    ./test-git-hooks.sh        # commit-msg and pre-push, with a stub in place of the network; pre-commit's gates.pathCommit, with real commits
+    ./test-git-hooks.sh        # commit-msg and pre-push, with a stub in place of the network; pre-commit's gates.pathCommit and gates.scanOnly, with real commits
     ./test-public-scan.sh      # public-scan.sh, in temp directories
     ./check-visibility.sh --selftest
     python3 -I check-csp-hashes.py --selftest

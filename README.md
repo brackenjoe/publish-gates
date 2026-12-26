@@ -169,6 +169,14 @@ them. Each came from a made-up secret that the default config passed:
   `${VAR}`, `%s` or a row of `x` or `*` pass; http and https are not in
   it).
 
+Expect secret-scanning alerts if you copy this file into a GitHub repo. The
+stock `gcp-api-key` rule carries an allowlist of sixteen well-known example
+keys, and the stock Bedrock rule's own pattern text looks like a key. GitHub's
+secret scanning reports the sixteen as "Google API Key", and `scan.sh`
+would report the Bedrock line (it is the one entry in `scan.baseline`). They are
+gitleaks' examples, unchanged from its release, not credentials of this
+repo; close the alerts as "used in tests" or "won't fix".
+
 What this does not do: a scanner knows the forms it has rules for. It
 catches a secret committed by mistake. It does not stop someone who means
 to get one through: an encoding, a split across lines, or a form with no

@@ -7,3 +7,4 @@
 # so a new finding of the same code in the same file is masked too: prefer an
 # inline suppression with a reason for anything new. `scan.sh --all` lists
 # entries that no longer match anything.
+gitleaks	gitleaks-config.toml	aws-amazon-bedrock-api-key-short-lived	the stock config's own allowlist regex for gitleaks' example key, not a credential

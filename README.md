@@ -16,7 +16,7 @@ bypassed by someone who means to.
 |---|---|---|
 | `scan.sh` | by hand, or from `git-hooks/pre-commit` on `git commit` | syntax errors and undefined names (ruff), insecure Python patterns (bandit), shell mistakes (shellcheck) and secret shapes (gitleaks) in the files being committed; `--secrets` runs gitleaks alone |
 | `git-hooks/pre-commit` | on `git commit`, in repos that opt in with `gates.scan true`, `gates.pathCommit true` or both | a commit that `scan.sh --staged` finds something in; and, with `gates.pathCommit`, a commit in the main checkout that names no paths, which would take whatever is staged, including what someone else staged in a checkout several people or agents share |
-| `git-hooks/commit-msg` | on `git commit` in a private repo | a message holding `owner/repo#N`, `owner/repo@sha` or a github.com issue, pull, commit or discussions URL: GitHub posts the commit's title on that public item's timeline, which leaks a private repo's history one line at a time |
+| `git-hooks/commit-msg` | on `git commit` in a private repo | a message holding `owner/repo#N`, `owner/repo@sha`, `user@sha`, `user#N`, `GH-N` or a github.com issue, pull, commit or discussions URL (the full list is in the section below): GitHub posts the commit's title on that public item's timeline, which leaks a private repo's history one line at a time |
 | `git-hooks/pre-push` | on every `git push` to github.com | the same cross-references in any commit being pushed, unless the target repo is known public (the gate behind `commit-msg`, which git skips for `-n`, cherry-pick, rebase and `am`); and any push to a GitHub repo that is not known private, unless `GATES_PUBLIC_PUSH_OK=yes` is on the command |
 | `public-scan.sh DIR` | by hand, before a directory goes public | IPv4, IPv6 and MAC addresses, Tailscale names, email addresses, phone numbers, token and key shapes of a dozen vendors, private key blocks, passwords in assignments and URLs, and your own list of private terms |
 | `check-media-metadata.py PATH...` | by hand, before photos or video go public | location and device metadata: every image and video is read by its bytes against a per-format allow-list of segments, chunks, boxes and tags, and what is not on the list is refused, the tag named and never its value |
@@ -60,9 +60,12 @@ verified on 8.30.1 only).
     python3 -m venv .venv-scan && .venv-scan/bin/pip install -r scan-requirements.txt
     # ruff, bandit and pip-audit, pinned
 
-- gitleaks, a release binary at `gitleaks/gitleaks` beside `scan.sh`, with
-  the release's default `config/gitleaks.toml` beside it as
-  `gitleaks/gitleaks.toml`. The config is always passed explicitly: a
+- gitleaks, a release binary at `gitleaks/gitleaks` beside `scan.sh`. The
+  config it runs with is `gitleaks-config.toml`, shipped beside `scan.sh`:
+  the 8.30.1 default config with rules added and one allowlist tightened
+  (see `scan.sh`, "The gitleaks config"). Without that file `scan.sh` falls
+  back to the release's own `config/gitleaks.toml`, placed beside the binary
+  as `gitleaks/gitleaks.toml`. The config is always passed explicitly: a
   `.gitleaks.toml` in a scanned tree must not be able to switch rules off.
 - shellcheck on `PATH` (apt, brew or a release binary).
 
@@ -140,6 +143,38 @@ blanket forms the tools accept, a bare `# noqa` or `# nosec`, work too; the
 scanner does not police them, and nothing checks that a reason is written
 beside the comment, which is a convention for you to keep).
 
+### The gitleaks config
+
+`gitleaks-config.toml` is gitleaks 8.30.1's default config with these
+changes; `diff gitleaks/gitleaks.toml gitleaks-config.toml` shows exactly
+them. Each came from a made-up secret that the default config passed:
+
+- The global allowlist `(?i)^true|false|null$` is anchored as a group. As
+  shipped, the alternation binds looser than the anchors, so any secret that
+  starts with `true`, contains `false` or ends in `null`, in any letter
+  case, was allowed.
+- `anthropic-oauth-token` (`sk-ant-oat01-`) and `anthropic-token-general`
+  (the `sk-ant-<kind><nn>-` forms: two to six lower-case letters, two
+  digits, then a body of 20 characters or more), both above an entropy
+  floor, so a low-entropy body passes.
+- `aws-access-token-glued`: the stock rule starts at a word boundary, so an
+  access key with a word character directly before it (`id_AKIA...`) was
+  not seen. It has an entropy floor too.
+- Four forms that had no rule: `putty-private-key-unencrypted` (a PuTTY key
+  file with `Encryption: none`), `netrc-password`, `password-hash-crypt`
+  (shadow-style `$1$`, `$5$`, `$6$`, `$y$`, `$2a$`/`$2b$`/`$2y$` hashes)
+  and `url-password-scheme` (a user and a password before the host of a
+  postgres, postgresql, mysql, mongodb, mongodb+srv, redis, amqp, rsync,
+  ftp, sftp or smb URL; common placeholders such as `<password>`,
+  `${VAR}`, `%s` or a row of `x` or `*` pass; http and https are not in
+  it).
+
+What this does not do: a scanner knows the forms it has rules for. It
+catches a secret committed by mistake. It does not stop someone who means
+to get one through: an encoding, a split across lines, or a form with no
+rule passes. Repeated testing kept finding one more such form; the list
+above is where adding rules stopped being worth it.
+
 `scan.exclude`, beside the script, lists paths not to lint, one glob per
 line (`*` crosses `/`). It and `scan.baseline` live in this clone, so every
 repo that opts in shares the one exclude list and the one baseline; their
@@ -203,9 +238,26 @@ both there.
 
 ## git-hooks/commit-msg and git-hooks/pre-push
 
-The rule: a commit message that holds `owner/repo#N`, `owner/repo@sha`, or
-a github.com issue, pull, commit or discussions URL is refused in a private
-repo. Write `owner/repo PR N` instead. A bare `#N` is not refused.
+The rule: a commit message that holds `owner/repo#N`, `owner/repo@sha`,
+`user@sha`, `user#N`, `GH-N`, or a github.com issue, pull, commit or
+discussions URL is refused in a private repo. Write `owner/repo PR N`
+instead. A bare `#N` is not refused. The sha may be upper-case hex.
+
+The URL is matched whatever the case of its scheme and host
+(`HTTPS://GitHub.com/...`), with or without a scheme, a `user@`, a port or
+a trailing dot on the host. The path word (`issues`, `pull`, `commit`,
+`discussions`) is matched in lower case only.
+
+The hook refuses more than GitHub is documented to link. GitHub's
+"Autolinked references and URLs" page lists `owner/repo#N`,
+`owner/repo@sha`, `user@sha`, `GH-N` and the plain URLs; the other
+variants are refused because we could not rule out that they link, and a
+refusal costs a reworded message while a link cannot be taken back. So
+expect false alarms: `user#N` also catches `issue#5`, `C#7` and
+`src/main.c#12`, `GH-N` is refused although it points into the same repo,
+and an email address is refused when its domain starts with seven or more
+hex characters (a domain such as `facade1.org`). An ordinary address
+passes.
 
 `commit-msg` is the early catch, on `git commit` and `git merge` (the two
 commands githooks(5) lists for it), where the repo's `origin` is in
@@ -477,3 +529,10 @@ does.
 ## Licence
 
 GPL-3.0-or-later, Copyright (C) 2026 Joe Fernandez. See [LICENSE](LICENSE).
+
+One file is not GPL: `gitleaks-config.toml` is a modified copy of the
+default config of [gitleaks](https://github.com/gitleaks/gitleaks) 8.30.1,
+Copyright (c) 2019 Zachary Rice, and is distributed here under gitleaks'
+MIT licence, whose text is [LICENSE.gitleaks](LICENSE.gitleaks). The
+changes are listed at the top of the file and under "The gitleaks config"
+above.

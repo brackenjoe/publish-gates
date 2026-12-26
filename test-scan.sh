@@ -91,7 +91,10 @@ if TOPSELF=$(git -C "$SELF" rev-parse --show-toplevel 2>/dev/null); then
 fi
 export GATES_SCAN_VENV=${GATES_SCAN_VENV:-$MAINDIR/.venv-scan}
 export GATES_GITLEAKS=${GATES_GITLEAKS:-$MAINDIR/gitleaks/gitleaks}
-export GATES_GITLEAKS_CONFIG=${GATES_GITLEAKS_CONFIG:-$MAINDIR/gitleaks/gitleaks.toml}
+# our tracked config beside this script when it is there (the code under test), else the release's default
+GL_DEFAULT=$MAINDIR/gitleaks/gitleaks.toml
+[ -f "$SELF/gitleaks-config.toml" ] && GL_DEFAULT=$SELF/gitleaks-config.toml
+export GATES_GITLEAKS_CONFIG=${GATES_GITLEAKS_CONFIG:-$GL_DEFAULT}
 for f in "$GATES_SCAN_VENV/bin/ruff" "$GATES_SCAN_VENV/bin/bandit" "$GATES_GITLEAKS" "$GATES_GITLEAKS_CONFIG"; do
   [ -e "$f" ] || { echo "scanner tool not found: $f" >&2; exit 2; }
 done
@@ -181,6 +184,73 @@ SECRET_TAIL=$(head -c 64 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -
 [ ${#SECRET_TAIL} -eq 36 ] || { echo "could not make a test token" >&2; exit 2; }
 mkrepo; put notes.txt "token = \"ghp_${SECRET_TAIL}\""$'\n'; commit
 expect "6  secret in a .txt: refused, redacted" 1 'notes\.txt:1: github-pat' "$SECRET_TAIL"
+
+# 6b (round 12, 2026-12-25) -------------------------------------------------
+# Every value is made up and written split, so this file holds none. Needs the
+# config's round 12 rules: anthropic-oauth-token, aws-access-token-glued and
+# the anchored true|false|null allowlist.
+rand() { head -c 256 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9' | head -c "$1"; }
+OAT_BODY=$(rand 60)
+[ ${#OAT_BODY} -eq 60 ] || { echo "could not make a test token" >&2; exit 2; }
+mkrepo; put notes.txt "t = sk-ant-""oat01-${OAT_BODY}"$'\n'; commit
+expect "6b oat01 token: refused as anthropic-oauth-token, redacted" 1 'notes\.txt:1: anthropic-oauth-token' "$OAT_BODY"
+mkrepo; put notes.txt "t = sk-ant-""oat01-TESTTOKEN-not-a-real-secret"$'\n'; commit
+expect "6b oat01 look-alike with a low-entropy body: not reported" 0
+GHP_FALSE="$(rand 15)false$(rand 16)"
+mkrepo; put notes.txt "token = \"gh""p_${GHP_FALSE}\""$'\n'; commit
+expect "6c ghp_ token whose body holds the letters false: refused (the allowlist matched them anywhere)" 1 'notes\.txt:1: github-pat' "$GHP_FALSE"
+GHP_NULL="$(rand 32)NULL"
+mkrepo; put notes.txt "token = \"gh""p_${GHP_NULL}\""$'\n'; commit
+expect "6c ghp_ token whose body ends in NULL: refused" 1 'notes\.txt:1: github-pat'
+AWS_BODY=Z4Q7W2X5J6HB3GC2
+mkrepo; put notes.txt "key = AKI""A${AWS_BODY}"$'\n'; commit
+expect "6d AWS key id alone: refused as aws-access-token" 1 'notes\.txt:1: aws-access-token' "$AWS_BODY"
+mkrepo; put notes.txt "id_AKI""A${AWS_BODY}"$'\n'; commit
+expect "6d AWS key id with a word character glued before it: refused" 1 'notes\.txt:1: aws-access-token-glued' "$AWS_BODY"
+mkrepo; put notes.txt "svcAKI""A${AWS_BODY}x"$'\n'; commit
+expect "6d AWS key id glued on both sides: refused" 1 'notes\.txt:1: aws-access-token-glued'
+mkrepo; put notes.txt $'api_k''ey = true\npass''word = false\nsec''ret = null\ntoken = "TRUE"\nkey: Null\n'; commit
+expect "6e the literals true, false and null are still allowlisted" 0
+
+# 6f (round 13, 2026-12-25) -------------------------------------------------
+# Four forms that had no rule. Every value is made up and written split.
+PW=$(rand 14)
+mkrepo; put notes.txt "PuTTY-User-""Key-File-2: ssh-rsa"$'\nEncryption: none\nComment: rsa-key\nPublic-Lines: 2\nAAAA\nPrivate-Lines: 1\nAAAA\n'; commit
+expect "6f PuTTY key file v2 with Encryption: none: refused" 1 'notes\.txt:1: putty-private-key-unencrypted'
+mkrepo; put notes.txt "PuTTY-User-""Key-File-3: ssh-ed25519"$'\r\nEncryption: none\r\nComment: k\r\n'; commit
+expect "6f PuTTY key file v3 with CRLF: refused" 1 'notes\.txt:1: putty-private-key-unencrypted'
+mkrepo; put notes.txt "PuTTY-User-""Key-File-2: ssh-rsa"$'\nEncryption: aes256-cbc\nComment: k\n'; commit
+expect "6f PuTTY key file that is encrypted: not reported" 0
+mkrepo; put notes.txt "machine ftp.example.org login joe pass""word ${PW}"$'\n'; commit
+expect "6g .netrc line: refused, redacted" 1 'notes\.txt:1: netrc-password' "$PW"
+mkrepo; put notes.txt "machine h.example.org"$'\n  login joe\n'"  pass""word ${PW}"$'\n'; commit
+expect "6g .netrc entry over three lines: refused" 1 'notes\.txt:1: netrc-password' "$PW"
+mkrepo; put notes.txt "default login anonymous pass""word ${PW}"$'\n'; commit
+expect "6g .netrc default entry: refused" 1 'notes\.txt:1: netrc-password'
+mkrepo; put notes.txt $'machine h login joe pass'$'word password\nmachine h login joe pass'$'word <password>\nmachine h login joe pass'$'word $PASS\nmachine h login joe pass'$'word ${PASS}\nmachine h login joe pass'$'word %s\nmachine h login joe pass'$'word ***\nmachine h login joe pass'$'word xxx\n'; commit
+expect "6g .netrc lines with a placeholder: not reported" 0
+for form in 1 5 5R 6 y B; do
+  case $form in
+    1)  h="\$1\$$(rand 8)\$$(rand 22)" ;;
+    5)  h="\$5\$$(rand 16)\$$(rand 43)" ;;
+    5R) h="\$5\$rounds=5000\$$(rand 12)\$$(rand 43)" ;;
+    6)  h="\$6\$$(rand 16)\$$(rand 86)" ;;
+    y)  h="\$y\$j9T\$$(rand 20)\$$(rand 43)" ;;
+    B)  h="\$2b\$12\$$(rand 53)" ;;
+  esac
+  mkrepo; put notes.txt "root:${h}:19000:0:99999:7:::"$'\n'; commit
+  expect "6h shadow-style hash form $form: refused, redacted" 1 'notes\.txt:1: password-hash-crypt' "${h:6}"
+done
+mkrepo; put notes.txt $'the $6$ scheme and $1$ salt $5$ and $y$ are shown, an example is $6$salt$short and $2b$12$tooshort\nprice $5$ each\n'; commit
+expect "6h hash scheme names and short look-alikes: not reported" 0
+for sch in postgres postgresql mysql mongodb mongodb+srv redis amqp rsync ftp sftp smb REDIS; do
+  mkrepo; put notes.txt "url = ${sch}://app:${PW}@db.example.org:5432/x"$'\n'; commit
+  expect "6i password in a $sch URL: refused, redacted" 1 'notes\.txt:1: url-password-scheme' "$PW"
+done
+mkrepo; put notes.txt "url = redis://:${PW}@cache:6379/0"$'\n'; commit
+expect "6i redis URL with an empty user: refused" 1 'notes\.txt:1: url-password-scheme' "$PW"
+mkrepo; put notes.txt $'a = postgres://u:pass''word@h/db\nb = mysql://u:pa''ss@h/db\nc = redis://u:xxx@h\nd = amqp://u:<password>@h\ne = ftp://u:$FTP_PASS@h\nf = sftp://u:${PASS}@h\ng = smb://u:%s@h\nh = mongodb://u:***@h\ni = postgres://u@h/db\nj = postgres://h:5432/db\nk = https://u:'"${PW}"$'@h\n'; commit
+expect "6i URLs with a placeholder or no password, and https: not reported" 0
 
 # 7 ---------------------------------------------------------------------
 mkrepo; put a.py "$CLEAN_PY"; printf '%s' "$BAD_PY" >"$R/a.py"; commit

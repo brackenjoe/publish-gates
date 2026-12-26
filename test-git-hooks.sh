@@ -247,6 +247,37 @@ cm "mixed-case origin URL: refused"                  1 https://github.com/EXAMPL
 CM_REPOS='EXAMPLE/Private-One'
 cm "mixed-case config, lowercase URL: refused"       1 https://github.com/example/private-one.git "$XREF"
 CM_REPOS="$PRIVATE_ONE $PRIVATE_TWO"
+# the URL half of the pattern is case-insensitive on scheme and host, and
+# takes www., user@ and :port (2026-12-25)
+O=https://github.com/example/private-one.git
+cm "URL: lower-case issue URL: refused"              1 $O "see https://github.com/example-owner/example-repo/issues/1"
+cm "URL: mixed-case host: refused"                   1 $O "see https://GitHub.com/example-owner/example-repo/issues/1"
+cm "URL: upper-case scheme and host: refused"        1 $O "HTTPS://GITHUB.COM/o/r/pull/3"
+cm "URL: explicit port: refused"                     1 $O "https://github.com:443/o/r/issues/1"
+cm "URL: http and www.: refused"                     1 $O "http://www.github.com/o/r/issues/2"
+cm "URL: user@ before the host: refused"             1 $O "https://user""@""github.com/o/r/pull/9"   # split: the public scan reads user@host as an email address
+cm "URL: upper-case www. and port: refused"          1 $O "https://WWW.GitHub.com:8443/o/r/discussions/4"
+cm "SHA: owner/repo@UPPER-CASE-HEX: refused"            1 $O "see Example-owner/Example-repo@ABCDEF1234 for detail"
+cm "prose naming GitHub.com, no repo path: accepted" 0 $O "we read it on GitHub.com yesterday"
+cm "URL of another host with /issues/1: accepted"    0 $O "see https://gitlab.com/o/r/issues/1"
+cm "owner/repo#12 still refused"                     1 $O "example-owner/example-repo#12"
+# round 12 (2026-12-25): the forms GitHub links without a repo part, and a
+# trailing dot on the host. Measured on the last 500 commit messages: none match.
+cm "user@sha: refused"                               1 $O "see someone@abcdef1 for detail"
+cm "user@UPPER-HEX: refused"                         1 $O "see Someone@ABCDEF1234 for detail"
+cm "user#N: refused"                                 1 $O "fixed in someone#15"
+cm "GH-N: refused"                                   1 $O "closes GH-26"
+cm "gh-n lower case: refused"                        1 $O "see gh-26"
+cm "host with a trailing dot: refused"               1 $O "https://github.com./o/r/issues/1"
+cm "host with a trailing dot and port: refused"      1 $O "https://github.com.:443/o/r/pull/1"
+cm "email a@b.co: accepted"                          0 $O "mail a@b.co about it"
+cm "noreply@anthropic.com trailer: accepted"         0 $O "plain
+
+Co-Authored-By: Claude <noreply@anthropic.com>"
+cm "users.noreply.github.com address: accepted"      0 $O "plain
+
+Co-authored-by: A B <12345+someone@users.noreply.github.com>"
+cm "item #3 and item#x prose: accepted"              0 $O "item #3 and a note about ghost-17 and light-7"
 
 # pre-push scan of the commits being pushed (every repo but a public one) ----------
 # Real `git push` over the fake ssh to a github.com URL. The work repo has no

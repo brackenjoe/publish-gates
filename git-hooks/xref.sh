@@ -19,9 +19,13 @@
 # are case-insensitive). The rule protects their history.
 private_repos=$(git config --get-all gates.privateRepo 2>/dev/null | tr '[:upper:]' '[:lower:]') || private_repos=''
 
-# owner/repo#N, owner/repo@sha, or a github.com issue, pull, commit or
-# discussions URL: what GitHub turns into a cross-reference.
-xref_regex='[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(#[0-9]+|@[0-9a-f]{7,40})|github\.com/[^/[:space:]]+/[^/[:space:]]+/(issues|pull|commit|discussions)/'
+# owner/repo#N, owner/repo@sha, user@sha, user#N, GH-N, or a github.com issue, pull, commit or
+# discussions URL: what GitHub turns into a cross-reference. The URL half is
+# case-insensitive on scheme and host (spelled out: grep -i on the whole
+# pattern would also make the @sha half match upper-case hex) and takes an
+# optional scheme, user@ and :port; the www. is covered by the unanchored
+# host.
+xref_regex='[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(#[0-9]+|@[0-9a-fA-F]{7,40})|([Hh][Tt][Tt][Pp][Ss]?://([^/@[:space:]]+@)?)?[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]\.?(:[0-9]+)?/[^/[:space:]]+/[^/[:space:]]+/(issues|pull|commit|discussions)/|(^|[^A-Za-z0-9_.@/-])[A-Za-z0-9][A-Za-z0-9-]{0,38}@[0-9a-fA-F]{7,40}([^0-9A-Za-z]|$)|(^|[^A-Za-z0-9_./#-])[A-Za-z][A-Za-z0-9-]{0,38}#[0-9]+|(^|[^A-Za-z0-9_])[Gg][Hh]-[0-9]+'
 
 # xref_is_private OWNER/REPO: 0 when it is in the list (case-insensitive,
 # as GitHub names are).

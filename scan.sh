@@ -145,7 +145,9 @@
 #                             DIR/.venv-scan/bin/pip install -r
 #                             DIR/scan-requirements.txt
 #   GATES_GITLEAKS            default DIR/gitleaks/gitleaks
-#   GATES_GITLEAKS_CONFIG     default DIR/gitleaks/gitleaks.toml
+#   GATES_GITLEAKS_CONFIG     default DIR/gitleaks-config.toml when that file is there (the
+#                             release's config with rules added or tightened, kept beside
+#                             this script), else DIR/gitleaks/gitleaks.toml
 #   GATES_PIP_AUDIT           default the venv's bin/pip-audit
 #   the shellcheck binary comes from PATH
 # MAIN is the main checkout, found from this script's own directory so a
@@ -166,7 +168,9 @@ fi
 DIR=$MAIN${REL:+/$REL}
 SCAN_VENV=${GATES_SCAN_VENV:-$DIR/.venv-scan}
 GITLEAKS=${GATES_GITLEAKS:-$DIR/gitleaks/gitleaks}
-GL_CONFIG=${GATES_GITLEAKS_CONFIG:-$DIR/gitleaks/gitleaks.toml}
+GL_DEFAULT=$DIR/gitleaks/gitleaks.toml
+[ -f "$DIR/gitleaks-config.toml" ] && GL_DEFAULT=$DIR/gitleaks-config.toml
+GL_CONFIG=${GATES_GITLEAKS_CONFIG:-$GL_DEFAULT}
 REBUILD="python3 -m venv $DIR/.venv-scan && $DIR/.venv-scan/bin/pip install -r $DIR/scan-requirements.txt"
 
 die() { echo "scan: $*" >&2; exit 2; }

@@ -219,6 +219,13 @@ rebuild line). A staged `*requirements*.txt` prints a reminder to run
 directory the commit passes with a one-line note. Bypass for one commit:
 `git commit --no-verify`.
 
+`scan.sh` reads `scan.baseline` and `scan.exclude` beside itself. If the
+gates are tracked in the repo you commit in and `core.hooksPath` is an
+absolute path into its main checkout, a commit made in a linked worktree
+reads the main checkout's copies, not the worktree's. A new baseline
+entry has to be in the main checkout before that commit. (A relative
+`core.hooksPath` runs the worktree's own hook instead; git 2.43.0.)
+
 With `gates.pathCommit true` it first refuses (exit 1) a commit that names
 no paths, when the commit runs in the repo's main checkout: `git commit -m
 msg` and `git commit -a` are refused, `git commit -m msg -- PATHS` and `-o
